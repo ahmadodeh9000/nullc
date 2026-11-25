@@ -5,7 +5,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-
 // defs
 enum token_type_t{
   TOK_EOF, 
@@ -16,6 +15,10 @@ enum token_type_t{
   TOK_STAR,
   TOK_SLASH,
   TOK_PERCENT,
+  TOK_ASSIGN,
+
+  TOK_INT,
+  TOK_IDENT,
 
   TOK_LPAREN,
   TOK_RPAREN,
@@ -27,11 +30,25 @@ enum token_type_t{
 struct token_t {
   enum token_type_t type;
   int num_val;
+
+  const char* name;
+  int len;
 };
 
 struct lexer_t {
   const char* src;
   int curr_pos;
+};
+
+
+struct keyword_t {
+  const char* name;
+  enum token_type_t type;
+};
+
+static const struct keyword_t keywords[] = {
+  {"print",TOK_PRINT},
+  {"int",TOK_INT},
 };
 
 /// lexer & tokens
@@ -45,21 +62,53 @@ static int isspace_(int ch) {
            c == '\r';
 }
 
-int my_isalpha(int c) {
-    return ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z'));
+static int my_isalpha(int c) {
+    return ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) ||  (c == '_');
 }
 
-int my_isalnum(int c) {
+static int my_isalnum(int c) {
     return ((c >= 'A' && c <= 'Z') ||
             (c >= 'a' && c <= 'z') ||
-            (c >= '0' && c <= '9'));
+            (c >= '0' && c <= '9') ||
+            (c == '_'));
 }
 
+static int lookup_keyword(const char* start, unsigned int len) {
+  for (unsigned int k = 0; k < sizeof(keywords)/sizeof(keywords[0]); k++) {
+    if (strlen(keywords[k].name) == len && strncmp(start ,keywords[k].name,len) == 0) {
+      return keywords[k].type;
+    }
+  }
+
+  return -1;
+}
 
 static int isnumber_(int ch) {
   return ch >= '0' && ch <= '9';
 }
 
+static struct token_t lex_word(struct lexer_t* lx) {
+
+  struct token_t tok = {0};
+
+  int start = lx->curr_pos;
+
+  while (my_isalnum(lx->src[lx->curr_pos])) lx->curr_pos++;
+
+  int len   = lx->curr_pos - start;
+  int type  = lookup_keyword(lx->src + start,len);
+
+  if (-1 == type) {
+    tok.type = TOK_IDENT;
+    tok.name = start + lx->src;
+    tok.len = len;
+    return tok;
+  }
+
+  tok.type = type;
+  return tok;
+
+}
 
 static struct token_t next_token(struct lexer_t* lx) {
     struct token_t tok = {0}; 
@@ -117,6 +166,12 @@ static struct token_t next_token(struct lexer_t* lx) {
       return tok;
     }
 
+    if (c == '=') {
+      tok.type = TOK_ASSIGN;
+      lx->curr_pos++;
+      return tok;
+    }
+
     if (isnumber_(c)) {
       int val = 0;
       while (isnumber_(lx->src[lx->curr_pos])) {
@@ -133,21 +188,7 @@ static struct token_t next_token(struct lexer_t* lx) {
     }
 
     if (my_isalpha(c)) {
-      int start = lx->curr_pos;
-      while (my_isalnum(lx->src[lx->curr_pos])) {
-        lx->curr_pos++;
-      }
-
-      int len = lx->curr_pos - start;
-
-      if (len == 5 && strncmp(lx->src + start,"print",5) == 0) {
-        tok.type = TOK_PRINT;
-        return tok;
-      }
-      else {
-        fprintf(stderr, "lex error: unknown word '%.*s'\n", len, lx->src + start);
-        exit(1);
-      }
+      return lex_word(lx);
     }
 
     if (isspace_(c)) {
@@ -163,10 +204,52 @@ static struct token_t next_token(struct lexer_t* lx) {
 
 /// parser
 
+
+struct var_t {
+  const char* name; // var name
+  int len;
+  int offset; // -4, -8, bluh, bluh
+};
+
 struct parser_t {
   struct lexer_t lx;
   struct token_t curr;
+
+  struct var_t vars[64];
+  int nvars;
 };
+
+struct var_t* find_var(struct parser_t* p, const char* name, int len) {
+  for ( int i = 0; i < p->nvars; i++) {
+    if (
+      (p->vars[i].len == len) && (strncmp(p->vars[i].name, name, len) == 0)
+    ) {
+      return &p->vars[i];
+    }
+  }
+
+  return NULL;
+}
+
+int declare_var(struct parser_t* p, const char* name, int len) {
+  if (find_var(p,name,len) != NULL) {
+    fprintf(stderr,"redeclared var name, use another name\n");
+    exit(1);
+  }
+
+  if (p->nvars == 64) {
+    fprintf(stderr,"too many variables\n");
+    exit(1);
+  }
+
+  int offset = -4 * (p->nvars + 1);
+  p->vars[p->nvars].name = name;
+  p->vars[p->nvars].len = len;
+  p->vars[p->nvars].offset = offset;
+
+  p->nvars++;
+  return offset;
+}
 
 enum node_type_t {
   NODE_NUM,
@@ -177,6 +260,8 @@ enum node_type_t {
   NODE_NEG,
   NODE_MOD,
   NODE_PRINT,
+  NODE_VAR,
+  NODE_ASSIGN,
 };
 
 struct node_t {
@@ -184,6 +269,7 @@ struct node_t {
   struct node_t* next;
   union {
     int num_val;    // when type = node num
+    int offset; // when type is var
     struct { struct node_t *left, *right; } ; // when type = node add
   };
 };
@@ -191,6 +277,7 @@ struct node_t {
 // parse functions defs
 static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_t t);
 static struct node_t* new_num(int val);
+static struct node_t* new_var(int offset);
 static void expect(struct parser_t* p,enum token_type_t t ,const char* msg);
 static struct node_t* parse_stmt(struct parser_t* p);
 static struct node_t* parse_program(struct parser_t* p);
@@ -220,6 +307,14 @@ static struct node_t* new_num(int val) {
   return n;
 }
 
+static struct node_t* new_var(int offset) {
+  struct node_t* n = calloc(1, sizeof(struct node_t));
+  n->offset = offset;
+  n->type = NODE_VAR;
+
+  return n;
+}
+
 
 void advance(struct parser_t* p) {
   p->curr = next_token(&(p->lx));
@@ -234,19 +329,21 @@ static void expect(struct parser_t* p,enum token_type_t t, const char* msg){
   advance(p);
 }
 
-static struct node_t* parse_stmt(struct parser_t* p) {
-  expect(p,TOK_PRINT,"expected print");
-  expect(p,TOK_LPAREN,"expected '('");
-  struct node_t* v = parse_expr(p);
-  expect(p,TOK_RPAREN,"expected ')'");
-  expect(p,TOK_SEMI,"expected ';'");
-
-  return new_bin(v,NULL,NODE_PRINT);
-}
 
 static struct node_t* parse_factor (struct parser_t* p) {
   if (p->curr.type == TOK_NUMBER) {
     struct node_t* n = new_num(p->curr.num_val);
+    advance(p);
+    return n;
+  }
+
+  if (p->curr.type == TOK_IDENT) {
+    struct var_t* v = find_var(p,p->curr.name,p->curr.len);
+    if (NULL == v) {
+      fprintf(stderr, "parse error: undeclared variable '%.*s'\n", p->curr.len, p->curr.name);
+      exit(1);
+    }
+    struct node_t* n = new_var(v->offset);
     advance(p);
     return n;
   }
@@ -314,6 +411,56 @@ static struct node_t* parse_expr(struct parser_t* p) {
   return left;
 }
 
+
+static struct node_t* parse_stmt(struct parser_t* p) {
+
+  if (p->curr.type == TOK_PRINT) {
+      expect(p,TOK_PRINT,"expected print");
+      expect(p,TOK_LPAREN,"expected '('");
+      struct node_t* v = parse_expr(p);
+      expect(p,TOK_RPAREN,"expected ')'");
+      expect(p,TOK_SEMI,"expected ';'");
+      return new_bin(v,NULL,NODE_PRINT);
+  }
+
+  if (p->curr.type == TOK_INT) {
+    advance(p);
+    if (p->curr.type != TOK_IDENT) {
+      fprintf(stderr,"expected variable name\n");
+      exit(1);
+    }
+
+    const char* name = p->curr.name;
+    int len = p->curr.len;
+    advance(p);
+    expect(p,TOK_ASSIGN, "expected '='");
+    struct node_t* value = parse_expr(p);
+    int offset = declare_var(p,name,len);
+    expect(p,TOK_SEMI, "expected ';'");
+
+    return new_bin(new_var(offset),value,NODE_ASSIGN);
+
+  }
+
+  if (p->curr.type == TOK_IDENT) {
+    struct var_t* v = find_var(p,p->curr.name, p->curr.len);
+    if (v == NULL) {
+      fprintf(stderr, "parse error: undeclared variable '%.*s'\n", p->curr.len, p->curr.name);
+      exit(1);
+    }
+    advance(p);
+    expect(p,TOK_ASSIGN,"expected '='");
+    struct node_t* value = parse_expr(p);
+    expect(p,TOK_SEMI,"expected ';'");
+    return new_bin(new_var(v->offset),value,NODE_ASSIGN);
+  }
+
+  fprintf(stderr, "parse error: expected a statement\n");
+  exit(1);
+
+}
+
+
 static struct node_t* parse_program(struct parser_t* p) {
   struct node_t* head = NULL, *tail = NULL;
 
@@ -329,10 +476,12 @@ static struct node_t* parse_program(struct parser_t* p) {
 
 // emitter
 
-static void emit_init() {
+static void emit_init(int nvars) {
   printf("# nullc rv32 code\n");
   printf(".text\n");
   printf("main:\n");
+  printf("mv s0, sp\n");
+  printf("addi sp, sp, %d\n",-4 * nvars);
 }
 
 static void emit_exit() {
@@ -372,6 +521,10 @@ static void emit_expr(struct node_t* n) {
     return;
   }
   
+  if (n->type == NODE_VAR) {
+    printf("lw a0, %d(s0)\n",n->offset);
+    return;
+  }
   emit_bin(n);
   
   const char* instr;
@@ -403,12 +556,21 @@ static void emit_expr(struct node_t* n) {
 }
 
 static void emit_stmt(struct node_t* s) {
-  emit_expr(s->left);
-  printf("li a7, 1\n");
-  printf("ecall\n");
-  printf("li a0, 10\n");
-  printf("li a7, 11\n"); // prints new line
-  printf("ecall\n");
+  if (s->type  == NODE_PRINT) {
+    emit_expr(s->left);
+    printf("li a7, 1\n");
+    printf("ecall\n");
+    printf("li a0, 10\n");
+    printf("li a7, 11\n"); // prints new line
+    printf("ecall\n");
+  }
+
+  if (s->type == NODE_ASSIGN) {
+    emit_expr(s->right);
+    printf("sw a0, %d(s0)\n",s->left->offset);
+  }
+
+  
 
 }
 
@@ -448,6 +610,7 @@ int main(int argc, char** argv) {
   struct parser_t p;
   p.lx.src = read_file(argv[1]);
   p.lx.curr_pos = 0;
+  p.nvars = 0;
   advance(&p);  // to load the first token
 
   struct node_t* tree = parse_program(&p); //ast
@@ -457,7 +620,7 @@ int main(int argc, char** argv) {
   }
   //print_tree(tree);
 
-  emit_init();
+  emit_init(p.nvars);
   for (struct node_t* s = tree; s != NULL; s = s->next) {
     emit_stmt(s);
   }
