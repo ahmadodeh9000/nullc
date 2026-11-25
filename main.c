@@ -9,10 +9,15 @@
 enum token_type_t{
   TOK_EOF, 
   TOK_NUMBER,
+
   TOK_PLUS,
   TOK_MINUS,
   TOK_STAR,
-  TOK_SLASH
+  TOK_SLASH,
+  TOK_PERCENT,
+
+  TOK_LPAREN,
+  TOK_RPAREN,
 };
 
 struct token_t {
@@ -72,6 +77,23 @@ static struct token_t next_token(struct lexer_t* lx) {
       lx->curr_pos++;
       return tok;
     }
+    if (c == '%') {
+      tok.type = TOK_PERCENT;
+      lx->curr_pos++;
+      return tok;
+    }
+
+    if (c == '(') {
+      tok.type = TOK_LPAREN;
+      lx->curr_pos++;
+      return tok;
+    }
+
+    if (c == ')') {
+      tok.type = TOK_RPAREN;
+      lx->curr_pos++;
+      return tok;
+    }
 
     if (isnumber_(c)) {
       int val = 0;
@@ -112,6 +134,8 @@ enum node_type_t {
   NODE_SUB,
   NODE_MUL,
   NODE_DIV,
+  NODE_NEG,
+  NODE_MOD,
 };
 
 struct node_t {
@@ -122,6 +146,26 @@ struct node_t {
   };
 };
 
+// parse functions defs
+static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_t t);
+static struct node_t* new_num(int val);
+
+//static void print_tree(struct node_t* n);
+void advance(struct parser_t* p);
+static struct node_t* parse_factor (struct parser_t* p) ;
+static struct node_t* parse_term(struct parser_t* p);
+static struct node_t* parse_expr(struct parser_t* p) ;
+
+
+static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_t t) {
+  struct node_t* n = calloc(1, sizeof(struct node_t));
+  n->type = t;
+  n->left = l;
+  n->right = r;
+  
+
+  return n;
+}
 
 static struct node_t* new_num(int val) {
   struct node_t* n = calloc(1,sizeof(struct node_t));
@@ -131,47 +175,7 @@ static struct node_t* new_num(int val) {
   return n;
 }
 
-static struct node_t* new_add(struct node_t* l, struct node_t* r) {
-  struct node_t* n = calloc(1, sizeof(struct node_t));
-  
-  n->type = NODE_ADD;
-  n->left  = l;
-  n->right = r;
-
-  return n;
-}
-
-static struct node_t* new_sub(struct node_t* l , struct node_t* r ) {
-  struct node_t* n = calloc(1, sizeof(struct node_t));
-
-  n->type = NODE_SUB;
-  n->left = l;
-  n->right = r;
-
-  return n;
-}
-
-static struct node_t* new_mul(struct node_t* l , struct node_t* r ) {
-  struct node_t* n = calloc(1, sizeof(struct node_t));
-
-  n->type = NODE_MUL;
-  n->left = l;
-  n->right = r;
-
-  return n;
-}
-
-static struct node_t* new_div(struct node_t* l , struct node_t* r ) {
-  struct node_t* n = calloc(1, sizeof(struct node_t));
-
-  n->type = NODE_DIV;
-  n->left = l;
-  n->right = r;
-
-  return n;
-}
-
-
+/*
 static void print_tree(struct node_t* n) {
   if (n->type == NODE_NUM) {
     printf("%d", n->num_val);
@@ -200,7 +204,7 @@ static void print_tree(struct node_t* n) {
     printf(")");
   }
 
-  if (n->type == NODE_MUL){
+  if (n->type == NODE_DIV){
     printf("(");
     print_tree(n->left);
     printf(" / ");
@@ -209,7 +213,7 @@ static void print_tree(struct node_t* n) {
   }
   
 }
-
+*/
 
 void advance(struct parser_t* p) {
   p->curr = next_token(&(p->lx));
@@ -217,25 +221,47 @@ void advance(struct parser_t* p) {
 }
 
 
-static struct node_t* parse_number(struct parser_t* p) {
-  if (p->curr.type != TOK_NUMBER) {
-    fprintf(stderr, "parse error: expected a number\n");
-    exit(1);
+static struct node_t* parse_factor (struct parser_t* p) {
+  if (p->curr.type == TOK_NUMBER) {
+    struct node_t* n = new_num(p->curr.num_val);
+    advance(p);
+    return n;
   }
-  struct node_t* n = new_num(p->curr.num_val);   // read the value first
-  advance(p);                                    // then move to the next token
-  return n;
+
+  if (p->curr.type == TOK_MINUS) {
+    advance(p);
+    struct node_t* child = parse_factor(p);
+    
+    return new_bin(child, NULL, NODE_NEG);
+  }
+
+  if (p->curr.type == TOK_LPAREN) {
+    advance(p);
+    struct node_t* n = parse_expr(p);
+    if (p->curr.type != TOK_RPAREN) {
+      fprintf(stderr,"expected ')'\n");
+      exit(1);
+    }
+    advance(p);
+    return n;
+  }
+
+  fprintf(stderr,"expected '(' or a number\n");
+  exit(1);
+
 }
 
+
 static struct node_t* parse_term(struct parser_t* p) {
-  struct node_t* left = parse_number(p);
-  while (p->curr.type == TOK_STAR || p->curr.type == TOK_SLASH) {
+  struct node_t* left = parse_factor(p);
+  while (p->curr.type == TOK_STAR || p->curr.type == TOK_SLASH || p->curr.type == TOK_PERCENT) {
     enum token_type_t op = p->curr.type;
     advance(p);
 
-    struct node_t* right = parse_number(p);
-    if (op == TOK_STAR)  left = new_mul(left,right);
-    if (op == TOK_SLASH) left = new_div(left,right);
+    struct node_t* right = parse_factor(p);
+    if (op == TOK_STAR)     left = new_bin(left,right,NODE_MUL);
+    if (op == TOK_SLASH)    left = new_bin(left,right,NODE_DIV);
+    if (op == TOK_PERCENT)  left = new_bin(left,right,NODE_MOD);
   }
 
   return left;
@@ -255,8 +281,8 @@ static struct node_t* parse_expr(struct parser_t* p) {
     advance(p);
 
     struct node_t* right = parse_term(p);
-    if (op == TOK_PLUS)  left = new_add(left,right);
-    if (op == TOK_MINUS) left = new_sub(left,right);
+    if (op == TOK_PLUS)  left = new_bin(left,right,NODE_ADD);
+    if (op == TOK_MINUS) left = new_bin(left,right,NODE_SUB);
     
 
   }
@@ -291,52 +317,69 @@ static void emit_push() {
   
 }
 
+static void emit_expr(struct node_t* n);
+static void emit_bin(struct node_t* n) {
+    emit_expr(n->left);
+    emit_push();
+    emit_expr(n->right);
+    emit_pop();
+}
 static void emit_expr(struct node_t* n) {
+
   
   if (n->type == NODE_NUM) {
     printf("li a0,%d\n",n->num_val);
     return;
   }
 
-  if (n->type == NODE_ADD) {
+  if (n->type == NODE_NEG) {
     emit_expr(n->left);
-    emit_push();
-    emit_expr(n->right);
-    emit_pop();
-    printf("add a0, t1, a0\n");
+    printf("sub a0, zero, a0\n");
+    return;
   }
+  
+  emit_bin(n);
+  
+  const char* instr;
+  
+  switch (n->type) {
+    case NODE_ADD:
+      instr = "add";
+      break;
+    case NODE_SUB:
+      instr = "sub";
+      break;
+    case NODE_MUL:
+      instr = "mul";
+      break;
+    case NODE_DIV:
+      instr = "div";
+      break;
+    case NODE_MOD:
+      instr = "rem";
+      break;
+    default:
+      fprintf(stderr,"nullc fatal error : wrong instr\n");
+      exit(1);
+  
+  }
+  
+  printf("%s a0, t1, a0\n",instr);
 
-  if (n->type == NODE_SUB) {
-    emit_expr(n->left);
-    emit_push();
-    emit_expr(n->right);
-    emit_pop();
-    printf("sub a0, t1, a0\n");
-  }
-
-  if (n->type == NODE_MUL) {
-    emit_expr(n->left);
-    emit_push();
-    emit_expr(n->right);
-    emit_pop();
-    printf("mul a0, t1, a0\n");
-  }
-
-  if (n->type == NODE_DIV) {
-    emit_expr(n->left);
-    emit_push();
-    emit_expr(n->right);
-    emit_pop();
-    printf("div a0, t1, a0\n");
-  }
 }
 
 
 
 // main driver
-int main() {
+int main(int argc, char** argv) {
+
+  if (argc != 2) {
+    fprintf(stderr, "usage: nullc \"<expression>\"\n");
+    return 1;
+  }
+
   struct parser_t p;
-  p.lx.src = "7 / 3";
+  p.lx.src = argv[1];
   p.lx.curr_pos = 0;
   advance(&p);  // to load the first token
 
