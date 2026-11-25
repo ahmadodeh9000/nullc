@@ -12,6 +12,7 @@ enum token_type_t{
   TOK_PLUS,
   TOK_MINUS,
   TOK_STAR,
+  TOK_SLASH
 };
 
 struct token_t {
@@ -66,6 +67,12 @@ static struct token_t next_token(struct lexer_t* lx) {
       return tok;
     }
 
+    if (c == '/') {
+      tok.type = TOK_SLASH;
+      lx->curr_pos++;
+      return tok;
+    }
+
     if (isnumber_(c)) {
       int val = 0;
       while (isnumber_(lx->src[lx->curr_pos])) {
@@ -104,6 +111,7 @@ enum node_type_t {
   NODE_ADD,
   NODE_SUB,
   NODE_MUL,
+  NODE_DIV,
 };
 
 struct node_t {
@@ -153,6 +161,16 @@ static struct node_t* new_mul(struct node_t* l , struct node_t* r ) {
   return n;
 }
 
+static struct node_t* new_div(struct node_t* l , struct node_t* r ) {
+  struct node_t* n = calloc(1, sizeof(struct node_t));
+
+  n->type = NODE_DIV;
+  n->left = l;
+  n->right = r;
+
+  return n;
+}
+
 
 static void print_tree(struct node_t* n) {
   if (n->type == NODE_NUM) {
@@ -181,6 +199,14 @@ static void print_tree(struct node_t* n) {
     print_tree(n->right);
     printf(")");
   }
+
+  if (n->type == NODE_MUL){
+    printf("(");
+    print_tree(n->left);
+    printf(" / ");
+    print_tree(n->right);
+    printf(")");
+  }
   
 }
 
@@ -203,10 +229,13 @@ static struct node_t* parse_number(struct parser_t* p) {
 
 static struct node_t* parse_term(struct parser_t* p) {
   struct node_t* left = parse_number(p);
-  while (p->curr.type == TOK_STAR) {
+  while (p->curr.type == TOK_STAR || p->curr.type == TOK_SLASH) {
+    enum token_type_t op = p->curr.type;
     advance(p);
+
     struct node_t* right = parse_number(p);
-    left = new_mul(left,right);
+    if (op == TOK_STAR)  left = new_mul(left,right);
+    if (op == TOK_SLASH) left = new_div(left,right);
   }
 
   return left;
@@ -292,6 +321,14 @@ static void emit_expr(struct node_t* n) {
     emit_pop();
     printf("mul a0, t1, a0\n");
   }
+
+  if (n->type == NODE_DIV) {
+    emit_expr(n->left);
+    emit_push();
+    emit_expr(n->right);
+    emit_pop();
+    printf("div a0, t1, a0\n");
+  }
 }
 
 
@@ -299,7 +336,7 @@ static void emit_expr(struct node_t* n) {
 // main driver
 int main() {
   struct parser_t p;
-  p.lx.src = "2 * 3 + 4 * 5";
+  p.lx.src = "7 / 3";
   p.lx.curr_pos = 0;
   advance(&p);  // to load the first token
 
