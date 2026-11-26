@@ -24,6 +24,13 @@ enum token_type_t{
   TOK_RPAREN,
   TOK_SEMI,
 
+  TOK_EQ, // ==
+  TOK_NE, // !=
+  TOK_LE, // <=
+  TOK_LT, // <
+  TOK_GE, // >=
+  TOK_GT, // >
+
   TOK_PRINT,
 };
 
@@ -167,10 +174,57 @@ static struct token_t next_token(struct lexer_t* lx) {
     }
 
     if (c == '=') {
-      tok.type = TOK_ASSIGN;
-      lx->curr_pos++;
-      return tok;
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        tok.type = TOK_EQ;
+        lx->curr_pos+=2;
+        return tok;
+      }
+      else {
+        tok.type = TOK_ASSIGN;
+        lx->curr_pos++;
+        return tok;
+      }
     }
+
+    if (c == '!') {
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        tok.type = TOK_NE;
+        lx->curr_pos +=2;
+        return tok;
+      }
+      else {
+        fprintf(stderr, "lex error: unexpected '!'\n");
+        exit(1);
+      }
+    }
+    
+    if (c == '<') {
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        tok.type = TOK_LE;
+        lx->curr_pos +=2;
+        return tok;
+      }
+      else {
+        tok.type = TOK_LT;
+        lx->curr_pos++;
+        return tok;
+      }
+    }
+
+    if (c == '>') {
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        tok.type = TOK_GE;
+        lx->curr_pos+=2;
+        return tok;
+      }
+
+      else {
+        tok.type = TOK_GT;
+        lx->curr_pos++;
+        return tok;
+      }
+    }
+
 
     if (isnumber_(c)) {
       int val = 0;
@@ -259,6 +313,12 @@ enum node_type_t {
   NODE_DIV,
   NODE_NEG,
   NODE_MOD,
+  NODE_GT,
+  NODE_GE,
+  NODE_LT,
+  NODE_LE,
+  NODE_EQ,
+  NODE_NE,
   NODE_PRINT,
   NODE_VAR,
   NODE_ASSIGN,
@@ -279,15 +339,18 @@ static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_
 static struct node_t* new_num(int val);
 static struct node_t* new_var(int offset);
 static void expect(struct parser_t* p,enum token_type_t t ,const char* msg);
-static struct node_t* parse_stmt(struct parser_t* p);
-static struct node_t* parse_program(struct parser_t* p);
+
 
 //static void print_tree(struct node_t* n);
 void advance(struct parser_t* p);
 static struct node_t* parse_factor (struct parser_t* p) ;
 static struct node_t* parse_term(struct parser_t* p);
-static struct node_t* parse_expr(struct parser_t* p) ;
-
+static struct node_t* parse_add(struct parser_t* p) ;
+static struct node_t* parse_relational(struct parser_t* p);
+static struct node_t* parse_equality(struct parser_t* p);
+static struct node_t* parse_expr(struct parser_t* p);
+static struct node_t* parse_stmt(struct parser_t* p);
+static struct node_t* parse_program(struct parser_t* p);
 
 static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_t t) {
   struct node_t* n = calloc(1, sizeof(struct node_t));
@@ -387,7 +450,7 @@ static struct node_t* parse_term(struct parser_t* p) {
   return left;
 }
 
-static struct node_t* parse_expr(struct parser_t* p) {
+static struct node_t* parse_add(struct parser_t* p) {
   struct node_t* left = parse_term(p);
 
   while (
@@ -407,6 +470,42 @@ static struct node_t* parse_expr(struct parser_t* p) {
 
   }
 
+
+  return left;
+}
+
+static struct node_t* parse_equality(struct parser_t* p) {
+  struct node_t* left = parse_relational(p);
+
+  while (p->curr.type == TOK_EQ || p->curr.type == TOK_NE) {
+    enum token_type_t op = p->curr.type;
+    advance(p);
+    struct node_t* right = parse_relational(p);
+    if (op == TOK_EQ) left = new_bin(left,right,NODE_EQ);
+    if (op == TOK_NE) left = new_bin(left,right,NODE_NE);
+  }
+
+  return left;
+}
+
+static struct node_t* parse_relational(struct parser_t* p) {
+  struct node_t* left = parse_add(p);
+
+  while (
+    p->curr.type == TOK_GT ||
+    p->curr.type == TOK_GE ||
+    p->curr.type == TOK_LT ||
+    p->curr.type == TOK_LE 
+  ) 
+  {
+    enum token_type_t op = p->curr.type;
+    advance(p);
+    struct node_t* right = parse_add(p);
+    if (op == TOK_GT) left = new_bin(left,right,NODE_GT);
+    if (op == TOK_GE) left = new_bin(left,right,NODE_GE);
+    if (op == TOK_LT) left = new_bin(left,right,NODE_LT);
+    if (op == TOK_LE) left = new_bin(left,right,NODE_LE);
+  }
 
   return left;
 }
@@ -460,6 +559,9 @@ static struct node_t* parse_stmt(struct parser_t* p) {
 
 }
 
+static struct node_t* parse_expr(struct parser_t* p) {
+  return parse_equality(p);
+}
 
 static struct node_t* parse_program(struct parser_t* p) {
   struct node_t* head = NULL, *tail = NULL;
@@ -545,6 +647,34 @@ static void emit_expr(struct node_t* n) {
     case NODE_MOD:
       instr = "rem";
       break;
+    case NODE_LT: {
+      printf("slt a0, t1, a0\n");
+      return;
+    }
+    case NODE_GT: {
+      printf("slt a0,a0, t1\n");
+      return;
+    }
+    case NODE_LE: {
+      printf("slt a0, a0, t1\n");
+      printf("xori a0, a0, 1\n");
+      return;
+    }
+    case NODE_GE: {
+      printf("slt a0, t1, a0\n");
+      printf("xori a0, a0, 1\n");
+      return;
+    }
+    case NODE_EQ: {
+      printf("sub a0, t1, a0\n");
+      printf("seqz a0, a0\n");
+      return;
+    }
+    case NODE_NE: {
+      printf("sub a0, t1, a0\n");
+      printf("snez a0, a0\n");
+      return;
+    }
     default:
       fprintf(stderr,"nullc fatal error : wrong instr\n");
       exit(1);
@@ -552,6 +682,7 @@ static void emit_expr(struct node_t* n) {
   }
   
   printf("%s a0, t1, a0\n",instr);
+  return;
 
 }
 

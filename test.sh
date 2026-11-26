@@ -162,6 +162,30 @@ check_err_msg "y = 3;" "undeclared variable 'y'"
 check_err_msg "int x = 1; x 2;" "expected '='"
 check_err_prog "int x = 1; x = 2"
 
+echo "== comparisons =="
+check "1 < 2" 1
+check "2 < 1" 0
+check "2 < 2" 0
+check "2 <= 2" 1
+check "3 <= 2" 0
+check "3 > 2" 1
+check "2 > 2" 0
+check "2 >= 2" 1
+check "1 >= 2" 0
+check "2 == 2" 1
+check "2 == 3" 0
+check "2 != 3" 1
+check "2 != 2" 0
+check "-1 < 0" 1
+check "1 + 2 < 4" 1
+check "1 + 2 == 3" 1
+check "1 < 2 == 1" 1
+check "(1 < 2) + (3 < 4)" 2
+check_prog "int x = 5; print(x >= 5); print(x != 5);" "1
+0"
+check_err "1 <"
+check_err "< 1"
+check_err "1 ! 2"
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
