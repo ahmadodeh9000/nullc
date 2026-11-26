@@ -22,7 +22,13 @@ enum token_type_t{
 
   TOK_LPAREN,
   TOK_RPAREN,
+  TOK_LBRACE,
+  TOK_RBRACE,
   TOK_SEMI,
+
+  TOK_IF,
+  TOK_ELSE,
+  TOK_WHL,
 
   TOK_EQ, // ==
   TOK_NE, // !=
@@ -56,6 +62,9 @@ struct keyword_t {
 static const struct keyword_t keywords[] = {
   {"print",TOK_PRINT},
   {"int",TOK_INT},
+  {"if",TOK_IF},
+  {"else",TOK_ELSE},
+  {"while",TOK_WHL},
 };
 
 /// lexer & tokens
@@ -163,6 +172,18 @@ static struct token_t next_token(struct lexer_t* lx) {
 
     if (c == ')') {
       tok.type = TOK_RPAREN;
+      lx->curr_pos++;
+      return tok;
+    }
+
+    if (c == '{') {
+      tok.type = TOK_LBRACE;
+      lx->curr_pos++;
+      return tok;
+    }
+
+    if (c == '}') {
+      tok.type = TOK_RBRACE;
       lx->curr_pos++;
       return tok;
     }
@@ -322,6 +343,9 @@ enum node_type_t {
   NODE_PRINT,
   NODE_VAR,
   NODE_ASSIGN,
+  NODE_IF,
+  NODE_WHL,
+  NODE_BLOCK,
 };
 
 struct node_t {
@@ -331,6 +355,8 @@ struct node_t {
     int num_val;    // when type = node num
     int offset; // when type is var
     struct { struct node_t *left, *right; } ; // when type = node add
+    struct { struct node_t *cond, *then, *els; }; // left is cond, r is stmt, and els is else
+    struct { struct node_t *wcond, *stmts; }; // while
   };
 };
 
@@ -338,10 +364,10 @@ struct node_t {
 static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_t t);
 static struct node_t* new_num(int val);
 static struct node_t* new_var(int offset);
+static struct node_t* new_if(struct node_t* cond, struct node_t* stmt, struct node_t* els);
+static struct node_t* new_while(struct node_t* cond, struct node_t* stmts);
+
 static void expect(struct parser_t* p,enum token_type_t t ,const char* msg);
-
-
-//static void print_tree(struct node_t* n);
 void advance(struct parser_t* p);
 static struct node_t* parse_factor (struct parser_t* p) ;
 static struct node_t* parse_term(struct parser_t* p);
@@ -351,6 +377,7 @@ static struct node_t* parse_equality(struct parser_t* p);
 static struct node_t* parse_expr(struct parser_t* p);
 static struct node_t* parse_stmt(struct parser_t* p);
 static struct node_t* parse_program(struct parser_t* p);
+static struct node_t* parse_stmt_list(struct parser_t* p, int stop);
 
 static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_t t) {
   struct node_t* n = calloc(1, sizeof(struct node_t));
@@ -369,6 +396,27 @@ static struct node_t* new_num(int val) {
 
   return n;
 }
+
+static struct node_t* new_if(struct node_t* cond, struct node_t* then, struct node_t* els) {
+  struct node_t* n = calloc(1, sizeof(struct node_t));
+  n->type = NODE_IF;
+  n->cond = cond;
+  n->then = then;
+  n->els  = els;
+
+  return n;
+}
+static struct node_t* new_while(struct node_t* cond, struct node_t* stmts) {
+  struct node_t* n = calloc(1, sizeof(struct node_t));
+
+  n->type = NODE_WHL;
+  n->cond = cond;
+  n->stmts = stmts;
+
+  return n;
+
+}
+
 
 static struct node_t* new_var(int offset) {
   struct node_t* n = calloc(1, sizeof(struct node_t));
@@ -510,6 +558,28 @@ static struct node_t* parse_relational(struct parser_t* p) {
   return left;
 }
 
+static struct node_t* parse_stmt_list(struct parser_t* p, int stop) {
+  struct node_t* head = NULL;
+  struct node_t* tail = NULL;
+
+  struct node_t* s = NULL;
+
+  while (p->curr.type != stop) {
+    if (p->curr.type == TOK_EOF) {
+      fprintf(stderr,"parse error: expected '}'\n");
+      exit(1);
+    }
+
+    s = parse_stmt(p);
+
+    if (!head) head = s;
+    else tail->next = s;
+    tail = s;
+
+  }
+
+  return head;
+}
 
 static struct node_t* parse_stmt(struct parser_t* p) {
 
@@ -520,6 +590,40 @@ static struct node_t* parse_stmt(struct parser_t* p) {
       expect(p,TOK_RPAREN,"expected ')'");
       expect(p,TOK_SEMI,"expected ';'");
       return new_bin(v,NULL,NODE_PRINT);
+  }
+
+  if (p->curr.type == TOK_LBRACE) {
+    advance(p);
+    struct node_t* body = parse_stmt_list(p,TOK_RBRACE);
+    expect(p,TOK_RBRACE,"'}'");
+    return new_bin(body,NULL,NODE_BLOCK);
+  }
+
+  if (p->curr.type == TOK_IF) {
+    advance(p);
+    expect(p,TOK_LPAREN,"expected '(' after if\n");
+    struct node_t* cond = parse_expr(p);
+    expect(p,TOK_RPAREN,"expected ')' after if\n");
+    struct node_t* stmt = parse_stmt(p);
+    struct node_t* els  = NULL;
+
+    if (p->curr.type == TOK_ELSE) {
+      advance(p);
+      els = parse_stmt(p);
+      
+    }
+
+    return new_if(cond,stmt,els);
+  }
+
+  if (p->curr.type == TOK_WHL) {
+    advance(p);
+    expect(p,TOK_LPAREN,"expected '(' after while\n");
+    struct node_t* cond = parse_expr(p);
+    expect(p,TOK_RPAREN,"expected ')' after while\n");
+    struct node_t* stmt = parse_stmt(p);
+
+    return new_while(cond,stmt);
   }
 
   if (p->curr.type == TOK_INT) {
@@ -564,16 +668,7 @@ static struct node_t* parse_expr(struct parser_t* p) {
 }
 
 static struct node_t* parse_program(struct parser_t* p) {
-  struct node_t* head = NULL, *tail = NULL;
-
-  while (p->curr.type != TOK_EOF) {
-    struct node_t* s = parse_stmt(p);
-    if (!head) head = s;
-    else tail->next = s;
-    tail = s;
-  }
-
-  return head;
+  return parse_stmt_list(p,TOK_EOF);
 }
 
 // emitter
@@ -685,7 +780,9 @@ static void emit_expr(struct node_t* n) {
   return;
 
 }
+static void emit_stmt_list(struct node_t* s);
 
+static int label_count = 0;
 static void emit_stmt(struct node_t* s) {
   if (s->type  == NODE_PRINT) {
     emit_expr(s->left);
@@ -701,11 +798,39 @@ static void emit_stmt(struct node_t* s) {
     printf("sw a0, %d(s0)\n",s->left->offset);
   }
 
-  
+  if (s->type == NODE_BLOCK) {
+    emit_stmt_list(s->left);
+  }
+
+  if (s->type == NODE_IF) {
+    int id = label_count++;
+    emit_expr(s->cond);
+    printf("beqz a0, else_%d\n",id);
+    emit_stmt(s->then);
+    printf("j endif_%d\n",id);
+    printf("else_%d:\n",id);
+    if (s->els) {
+      emit_stmt(s->els);
+    }
+    printf("endif_%d:\n",id);
+  }
+
+  if (s->type == NODE_WHL) {
+    
+    int id = label_count++;
+    printf("while_%d:\n",id);
+    emit_expr(s->cond);
+    printf("beqz a0, endwhile_%d\n",id);
+    emit_stmt(s->stmts);
+    printf("j while_%d\n",id);
+    printf("endwhile_%d:\n",id);
+  }
 
 }
 
-
+static void emit_stmt_list(struct node_t* s) {
+  for ( ; s != NULL ; s = s->next) emit_stmt(s);
+}
 
 // main driver
 

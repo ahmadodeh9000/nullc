@@ -19,7 +19,7 @@ bad() { echo "FAIL: $1"; fail=$((fail + 1)); }
 # when a program produces no output.
 run() {
   ./nullc "$SRC" > "$ASM" 2>/dev/null || return 1
-  $RARS nc "$ASM" | sed '/^Program terminated by calling exit$/d'
+  $RARS nc 1000000 "$ASM" | sed '/^Program terminated by calling exit$/d'
 }
 
 # check "expr" expected        -> wraps the expression in print(...);
@@ -186,6 +186,46 @@ check_prog "int x = 5; print(x >= 5); print(x != 5);" "1
 check_err "1 <"
 check_err "< 1"
 check_err "1 ! 2"
+
+echo "== blocks =="
+check_prog "{ print(1); print(2); }" "1
+2"
+check_prog "{ }" ""
+check_prog "{ { print(3); } }" 3
+check_prog "int x = 1; { x = x + 1; print(x); } print(x);" "2
+2"
+check_prog "{ int y = 5; print(y); }" 5
+check_err_msg "{ print(1);" "expected '}'"
+check_err_msg "print(1); }" "expected a statement"
+
+
+echo "== if / else =="
+check_prog "if (1) print(1);" 1
+check_prog "if (0) print(1);" ""
+check_prog "if (1) print(1); else print(2);" 1
+check_prog "if (0) print(1); else print(2);" 2
+check_prog "int x = 5; if (x > 3) { print(1); print(2); }" "1
+2"
+check_prog "int x = 5; if (x == 1) print(1); else if (x == 5) print(5); else print(0);" 5
+check_prog "if (1) if (0) print(1); else print(2);" 2
+check_prog "if (1) { if (1) print(1); } if (1) print(2);" "1
+2"
+check_prog "int x = 0; if (1) x = 7; print(x);" 7
+check_err_msg "if 1 print(1);" "expected '('"
+check_err_msg "if (1 print(1);" "expected ')'"
+check_err_prog "else print(1);"
+
+echo "== while =="
+check_prog "int i = 1; int sum = 0; while (i <= 10) { sum = sum + i; i = i + 1; } print(sum);" 55
+check_prog "while (0) print(1);" ""
+check_prog "int i = 3; while (i > 0) { print(i); i = i - 1; }" "3
+2
+1"
+check_prog "int n = 5; int f = 1; while (n > 1) { f = f * n; n = n - 1; } print(f);" 120
+check_prog "int i = 0; int c = 0; while (i < 3) { int j = 0; while (j < 3) { c = c + 1; j = j + 1; } i = i + 1; } print(c);" 9
+check_prog "int i = 0; int s = 0; while (i < 10) { if (i % 2 == 0) s = s + i; i = i + 1; } print(s);" 20
+check_err_msg "while 1 print(1);" "expected '('"
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

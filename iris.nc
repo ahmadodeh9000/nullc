@@ -1,6 +1,11 @@
 int x = 10;
-int y = 20;
 
-int z = 23;
+int y = x + 2 - 10;
 
-print(x + y + z);
+if (y == 2) {
+    print(100);
+}
+
+else {
+    print(-100);
+}
