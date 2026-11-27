@@ -3,6 +3,7 @@
 # usage: ./test.sh
 
 RARS="java -jar $HOME/Coding/rars/rars.jar"
+MAXSTEPS=1000000      # stops runaway loops; delete "$MAXSTEPS" in run() if your RARS rejects it
 SRC=/tmp/nullc_t.nc
 ASM=/tmp/nullc_t.s
 
@@ -19,50 +20,46 @@ bad() { echo "FAIL: $1"; fail=$((fail + 1)); }
 # when a program produces no output.
 run() {
   ./nullc "$SRC" > "$ASM" 2>/dev/null || return 1
-  $RARS nc 1000000 "$ASM" | sed '/^Program terminated by calling exit$/d'
+  $RARS nc $MAXSTEPS "$ASM" | sed '/^Program terminated by calling exit$/d'
 }
 
-# check "expr" expected        -> wraps the expression in print(...);
-check() {
-  printf 'print(%s);\n' "$1" > "$SRC"
+# ---- writers: put the test source into $SRC ----
+wrap_expr() { printf 'int main() { print(%s); }\n' "$1" > "$SRC"; }
+wrap_body() { printf 'int main() {\n%s\n}\n' "$1" > "$SRC"; }
+wrap_raw()  { printf '%s\n' "$1" > "$SRC"; }
+
+# ---- core checks (use whatever is already in $SRC) ----
+_check_out() {   # _check_out label expected
   got=$(run) || { bad "$1 (nullc rejected it)"; return; }
   if [ "$got" = "$2" ]; then ok "$1"; else bad "$1 (got '$got', want '$2')"; fi
 }
-
-# check_prog "program" expected  -> program is used as-is
-check_prog() {
-  printf '%s\n' "$1" > "$SRC"
-  got=$(run) || { bad "prog: $1 (nullc rejected it)"; return; }
-  if [ "$got" = "$2" ]; then ok "prog: $1"
-  else bad "prog: $1 (got '$got', want '$2')"; fi
-}
-
-# check_err "expr"  -> nullc must reject print(expr);
-check_err() {
-  printf 'print(%s);\n' "$1" > "$SRC"
+_check_err() {   # _check_err label
   if ./nullc "$SRC" > /dev/null 2>&1; then bad "$1 (should error)"
   else ok "$1 (error)"; fi
 }
-
-# check_err_prog "program"  -> nullc must reject the program
-check_err_prog() {
-  printf '%s\n' "$1" > "$SRC"
-  if ./nullc "$SRC" > /dev/null 2>&1; then bad "prog: $1 (should error)"
-  else ok "prog: $1 (error)"; fi
-}
-
-# check_err_msg "program" "text"  -> nullc must reject it AND stderr must contain text
-check_err_msg() {
-  printf '%s\n' "$1" > "$SRC"
+_check_msg() {   # _check_msg label text
   if err=$(./nullc "$SRC" 2>&1 > /dev/null); then
-    bad "prog: $1 (should error)"
+    bad "$1 (should error)"
   else
     case "$err" in
-      *"$2"*) ok "prog: $1 (error: $2)" ;;
-      *)      bad "prog: $1 (got error '$err', want '$2')" ;;
+      *"$2"*) ok "$1 (error: $2)" ;;
+      *)      bad "$1 (got error '$err', want '$2')" ;;
     esac
   fi
 }
+
+# expression tests: wrapped as  int main() { print(EXPR); }
+check()          { wrap_expr "$1"; _check_out "$1" "$2"; }
+check_err()      { wrap_expr "$1"; _check_err "$1"; }
+
+# statement tests: wrapped as  int main() { STATEMENTS }
+check_prog()     { wrap_body "$1"; _check_out "prog: $1" "$2"; }
+check_err_prog() { wrap_body "$1"; _check_err "prog: $1"; }
+check_err_msg()  { wrap_body "$1"; _check_msg "prog: $1" "$2"; }
+
+# whole-program tests: used as-is (for multiple functions)
+check_raw()      { wrap_raw "$1"; _check_out "raw: $1" "$2"; }
+check_err_raw()  { wrap_raw "$1"; _check_msg "raw: $1" "$2"; }
 
 echo "== add / sub =="
 check "60 + 7" 67
@@ -181,6 +178,8 @@ check "1 + 2 < 4" 1
 check "1 + 2 == 3" 1
 check "1 < 2 == 1" 1
 check "(1 < 2) + (3 < 4)" 2
+check "1 < 2 + 3" 1
+check "3 == 1 + 2" 1
 check_prog "int x = 5; print(x >= 5); print(x != 5);" "1
 0"
 check_err "1 <"
@@ -196,8 +195,7 @@ check_prog "int x = 1; { x = x + 1; print(x); } print(x);" "2
 2"
 check_prog "{ int y = 5; print(y); }" 5
 check_err_msg "{ print(1);" "expected '}'"
-check_err_msg "print(1); }" "expected a statement"
-
+check_err_msg "print(1); }" "expected 'int'"
 
 echo "== if / else =="
 check_prog "if (1) print(1);" 1
@@ -226,7 +224,6 @@ check_prog "int i = 0; int c = 0; while (i < 3) { int j = 0; while (j < 3) { c =
 check_prog "int i = 0; int s = 0; while (i < 10) { if (i % 2 == 0) s = s + i; i = i + 1; } print(s);" 20
 check_err_msg "while 1 print(1);" "expected '('"
 
-
 echo "== logical =="
 check "!0" 1
 check "!5" 0
@@ -249,7 +246,35 @@ check_err "1 & 2"
 check_err "1 | 2"
 check_err "1 &&"
 
-
+echo "== functions =="
+check_raw "int main() { print(42); }" 42
+check_raw "int main() { int x = 3; int y = 4; print(x * y); }" 12
+check_raw "int main() { int a = 1; int b = 2; int c = 3; int d = 4; int e = 5; print(a + b + c + d + e); }" 15
+check_raw "int helper() { print(1); } int main() { print(2); }" 2
+check_raw "int main() { print(2); } int helper() { print(1); }" 2
+check_raw "int f() { int a = 9; } int main() { int a = 5; print(a); }" 5
+check_err_raw "print(1);" "expected 'int'"
+check_err_raw "int main() print(1);" "expected '{'"
+check_err_raw "int () { }" "expected function name"
+check_err_raw "int main { }" "expected '('"
+check_raw "int five() { return 5; } int main() { print(five()); }" 5
+check_raw "int two() { return 2; } int main() { print(two() + two() * 3); }" 8
+check_raw "int f() { print(7); } int main() { f(); f(); }" "7
+7"
+check_raw "int main() { return 1; print(2); }" ""
+check_raw "int f() { if (1) return 1; return 2; } int main() { print(f()); }" 1
+check_raw "int g() { int x = 10; return x * 2; } int main() { int x = 1; print(g() + x); }" 21
+check_raw "int a() { return 3; } int b() { return a() + 1; } int main() { print(b()); }" 4
+check_raw "int main() { print(1 + five()); } int five() { return 5; }" 6
+check_raw "int five() { return 5; } int main() { print(five()); }" 5
+check_raw "int two() { return 2; } int main() { print(two() + two() * 3); }" 8
+check_raw "int f() { print(7); } int main() { f(); f(); }" "7
+7"
+check_raw "int main() { return 1; print(2); }" ""
+check_raw "int f() { if (1) return 1; return 2; } int main() { print(f()); }" 1
+check_raw "int g() { int x = 10; return x * 2; } int main() { int x = 1; print(g() + x); }" 21
+check_raw "int a() { return 3; } int b() { return a() + 1; } int main() { print(b()); }" 4
+check_raw "int main() { print(1 + five()); } int five() { return 5; }" 6
 
 echo
 echo "passed: $pass  failed: $fail"
