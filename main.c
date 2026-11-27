@@ -36,6 +36,11 @@ enum token_type_t{
   TOK_LT, // <
   TOK_GE, // >=
   TOK_GT, // >
+  
+  /*todo: when implementing bitwise op use BITWISE_ as prefix*/
+  TOK_AND,  // &&
+  TOK_OR,   // ||
+  TOK_NOT,  // !
 
   TOK_PRINT,
 };
@@ -214,7 +219,39 @@ static struct token_t next_token(struct lexer_t* lx) {
         return tok;
       }
       else {
-        fprintf(stderr, "lex error: unexpected '!'\n");
+        tok.type = TOK_NOT;
+        lx->curr_pos++;
+        return tok;        
+      }
+    }
+
+    if (c == '&') {
+      if (lx->src[lx->curr_pos + 1] == '&') {
+        tok.type = TOK_AND;
+        lx->curr_pos += 2;
+        return tok;
+      }
+
+      // for now its an error
+
+      else {
+        fprintf(stderr, "bitwise and is not supported yet lol\n");
+        exit(1);
+      }
+    }
+
+
+   if (c == '|') {
+      if (lx->src[lx->curr_pos + 1] == '|') {
+        tok.type = TOK_OR;
+        lx->curr_pos += 2;
+        return tok;
+      }
+
+      // for now its an error
+
+      else {
+        fprintf(stderr, "bitwise or is not supported yet lol\n");
         exit(1);
       }
     }
@@ -345,6 +382,9 @@ enum node_type_t {
   NODE_ASSIGN,
   NODE_IF,
   NODE_WHL,
+  NODE_AND,
+  NODE_OR,
+  NODE_NOT,  
   NODE_BLOCK,
 };
 
@@ -354,7 +394,7 @@ struct node_t {
   union {
     int num_val;    // when type = node num
     int offset; // when type is var
-    struct { struct node_t *left, *right; } ; // when type = node add
+    struct { struct node_t *left, *right; } ;
     struct { struct node_t *cond, *then, *els; }; // left is cond, r is stmt, and els is else
     struct { struct node_t *wcond, *stmts; }; // while
   };
@@ -368,7 +408,11 @@ static struct node_t* new_if(struct node_t* cond, struct node_t* stmt, struct no
 static struct node_t* new_while(struct node_t* cond, struct node_t* stmts);
 
 static void expect(struct parser_t* p,enum token_type_t t ,const char* msg);
-void advance(struct parser_t* p);
+static void advance(struct parser_t* p);
+
+static struct node_t* parse_and(struct parser_t* p);
+static struct node_t* parse_or(struct parser_t* p);
+
 static struct node_t* parse_factor (struct parser_t* p) ;
 static struct node_t* parse_term(struct parser_t* p);
 static struct node_t* parse_add(struct parser_t* p) ;
@@ -427,7 +471,7 @@ static struct node_t* new_var(int offset) {
 }
 
 
-void advance(struct parser_t* p) {
+static void advance(struct parser_t* p) {
   p->curr = next_token(&(p->lx));
 
 }
@@ -464,6 +508,13 @@ static struct node_t* parse_factor (struct parser_t* p) {
     struct node_t* child = parse_factor(p);
     
     return new_bin(child, NULL, NODE_NEG);
+  }
+
+  if (p->curr.type == TOK_NOT) {
+    advance(p);
+    struct node_t* child = parse_factor(p);
+
+    return new_bin(child, NULL, NODE_NOT);
   }
 
   if (p->curr.type == TOK_LPAREN) {
@@ -663,8 +714,34 @@ static struct node_t* parse_stmt(struct parser_t* p) {
 
 }
 
+
+static struct node_t* parse_and(struct parser_t* p) {
+  struct node_t* left = parse_equality(p);
+
+  while (p->curr.type == TOK_AND) {
+    advance(p);
+    struct node_t* right = parse_equality(p);
+    left = new_bin(left, right, NODE_AND);
+  }
+
+  return left;
+}
+
+static struct node_t* parse_or (struct parser_t* p) {
+  struct node_t* left = parse_and(p);
+
+  while (p->curr.type == TOK_OR) {
+    advance(p);
+    struct node_t* right = parse_and(p);
+    left = new_bin(left , right , NODE_OR);
+  }
+
+  return left;
+}
+
+
 static struct node_t* parse_expr(struct parser_t* p) {
-  return parse_equality(p);
+  return parse_or(p);
 }
 
 static struct node_t* parse_program(struct parser_t* p) {
@@ -672,6 +749,9 @@ static struct node_t* parse_program(struct parser_t* p) {
 }
 
 // emitter
+//
+static int label_count = 0;
+
 
 static void emit_init(int nvars) {
   printf("# nullc rv32 code\n");
@@ -716,6 +796,35 @@ static void emit_expr(struct node_t* n) {
     emit_expr(n->left);
     printf("sub a0, zero, a0\n");
     return;
+  }
+
+
+  if (n->type == NODE_AND) {
+    int id = label_count++;
+    emit_expr(n->left);
+    printf("beqz a0, and_end_%d\n",id);
+    emit_expr(n->right);
+    printf("and_end_%d:\n",id);
+    printf("snez a0,a0\n");
+    return;
+  }
+
+
+  if (n->type == NODE_OR) {
+    int id = label_count++;
+    emit_expr(n->left);
+    printf("bnez a0, or_end_%d\n",id);
+    emit_expr(n->right);
+    printf("or_end_%d:\n",id);
+    printf("snez a0,a0\n");
+    return;
+  }
+
+
+  if (n->type == NODE_NOT) {
+     emit_expr(n->left);
+     printf("seqz a0, a0\n");
+     return;
   }
   
   if (n->type == NODE_VAR) {
@@ -782,7 +891,6 @@ static void emit_expr(struct node_t* n) {
 }
 static void emit_stmt_list(struct node_t* s);
 
-static int label_count = 0;
 static void emit_stmt(struct node_t* s) {
   if (s->type  == NODE_PRINT) {
     emit_expr(s->left);

@@ -226,6 +226,31 @@ check_prog "int i = 0; int c = 0; while (i < 3) { int j = 0; while (j < 3) { c =
 check_prog "int i = 0; int s = 0; while (i < 10) { if (i % 2 == 0) s = s + i; i = i + 1; } print(s);" 20
 check_err_msg "while 1 print(1);" "expected '('"
 
+
+echo "== logical =="
+check "!0" 1
+check "!5" 0
+check "!!7" 1
+check "!1 + 1" 1
+check "!(1 + 1)" 0
+check "1 && 1" 1
+check "1 && 0" 0
+check "0 && 1" 0
+check "5 && 3" 1
+check "0 || 0" 0
+check "0 || 7" 1
+check "1 || 0 && 0" 1
+check "0 && 1 || 1" 1
+check "1 < 2 && 2 < 3" 1
+check "1 != 1 || 2 == 2" 1
+check_prog "int i = 0; while (i < 10 && i != 5) i = i + 1; print(i);" 5
+check_prog "int x = 3; if (!(x == 3)) print(1); else print(2);" 2
+check_err "1 & 2"
+check_err "1 | 2"
+check_err "1 &&"
+
+
+
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]

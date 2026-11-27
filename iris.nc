@@ -1,11 +1,6 @@
-int x = 10;
+int x = 0;
 
-int y = x + 2 - 10;
-
-if (y == 2) {
-    print(100);
-}
-
-else {
-    print(-100);
+while (x < 10) {
+    print(x);
+    x = x + 1;
 }
