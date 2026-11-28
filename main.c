@@ -1,4 +1,4 @@
-// nullc: a small c compiler 
+// nullc: a small c-like compiler 
 // @author: ahmad odeh 
 
 #include <stdio.h>
@@ -577,12 +577,13 @@ static struct node_t* parse_stmt_list(struct parser_t* p, enum token_type_t stop
 static struct node_t* parse_args(struct parser_t* p, int* args);
 
 static int size_of(struct type_t* t) {
-  if (t->kind == TY_INT || t->kind == TY_PTR) return 4;
+  (void)t;
+  return 4;
 }
 
 static int same_type(struct type_t* t1,struct type_t* t2) {
   if (t1->kind != t2->kind) return 0;
-  if (t1->kind == TY_PTR)   return same_type(t1,t2);
+  if (t1->kind == TY_PTR)   return same_type(t1->base,t2->base);
   return 1;
 }
 
@@ -901,6 +902,42 @@ static struct node_t* parse_factor (struct parser_t* p) {
 }
 
 
+static struct node_t* make_add(struct node_t* l, struct node_t* r) {
+  if (l->ty->kind == TY_INT && r->ty->kind == TY_INT) return new_bin(l, r, NODE_ADD);
+  if (l->ty->kind == TY_INT && r->ty->kind == TY_PTR) { struct node_t* t = l; l = r; r = t; }
+  if (r->ty->kind == TY_PTR) {
+    fprintf(stderr, "parse error: cannot add two pointers\n");
+    exit(1);
+  }
+  struct node_t* scaled = new_bin(r, new_num(size_of(l->ty->base)), NODE_MUL);
+  struct node_t* n = new_bin(l, scaled, NODE_ADD);
+  n->ty = l->ty;
+  return n;
+}
+
+static struct node_t* make_sub(struct node_t* l, struct node_t* r) {
+  if (l->ty->kind == TY_INT && r->ty->kind == TY_INT) return new_bin(l, r, NODE_SUB);
+  if (l->ty->kind == TY_INT && r->ty->kind == TY_PTR) {
+    fprintf(stderr, "parse error: cannot subtract a pointer from an int\n");
+    exit(1);
+  }
+  if (r->ty->kind == TY_INT) {
+    struct node_t* scaled = new_bin(r, new_num(size_of(l->ty->base)), NODE_MUL);
+    struct node_t* n = new_bin(l, scaled, NODE_SUB);
+    n->ty = l->ty;
+    return n;
+  }
+  struct node_t* bytes = new_bin(l, r, NODE_SUB);
+  return new_bin(bytes, new_num(size_of(l->ty->base)), NODE_DIV);
+}
+
+static void check_assign(struct type_t* target, struct node_t* value) {
+  if (same_type(target, value->ty)) return;
+  if (target->kind == TY_PTR && value->type == NODE_NUM && value->num_val == 0) return;
+  fprintf(stderr, "parse error: type mismatch\n");
+  exit(1);
+}
+
 static struct node_t* parse_term(struct parser_t* p) {
   struct node_t* left = parse_factor(p);
   while (p->curr.type == TOK_STAR || p->curr.type == TOK_SLASH || p->curr.type == TOK_PERCENT) {
@@ -930,8 +967,8 @@ static struct node_t* parse_add(struct parser_t* p) {
     advance(p);
 
     struct node_t* right = parse_term(p);
-    if (op == TOK_PLUS)  left = new_bin(left,right,NODE_ADD);
-    if (op == TOK_MINUS) left = new_bin(left,right,NODE_SUB);
+    if (op == TOK_PLUS)  left = make_add(left,right);
+    if (op == TOK_MINUS) left = make_sub(left,right);
     
 
   }
@@ -1141,6 +1178,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
     advance(p);
     expect(p,TOK_ASSIGN, "expected ':='");
     struct node_t* value = parse_expr(p);
+    check_assign(ty, value);
     int offset = declare_var(p,name,len,ty);
     expect(p,TOK_SEMI, "expected ';'");
 
@@ -1153,6 +1191,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
     expect(p,TOK_ASSIGN, "expected ':='");
     struct node_t* v = parse_expr(p);
     expect(p,TOK_SEMI, "expected ';'");
+    check_assign(target->ty, v);
 
     return new_bin(target,v,NODE_ASSIGN);
   }
@@ -1181,6 +1220,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
     expect(p, TOK_ASSIGN, "expected ':='");
     struct node_t* value = parse_expr(p);
     expect(p, TOK_SEMI, "expected ';'");
+    check_assign(target->ty, value);
     return new_bin(target, value, NODE_ASSIGN);
   }
 

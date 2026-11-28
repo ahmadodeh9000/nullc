@@ -357,6 +357,19 @@ check_raw "int swap(int* a, int* b) { int t := *a; *a := *b; *b := t; return 0; 
 1"
 check_err_msg "int x := 1; *x := 2;" "dereference"
 
+check_prog "int a := 1; int b := 2; int* p := &a; print(*(p - 1));" 2
+check_prog "int a := 1; int b := 2; int* p := &b; print(*(p + 1));" 1
+check_prog "int a := 1; int b := 2; int* p := &b; print(*(1 + p));" 1
+check_prog "int a := 1; int b := 2; print(&a - &b);" 1
+check_prog "int x := 0; int* p := &x; int* q := p + 2; print(q - p);" 2
+check_prog "int* p := 0; print(p == 0);" 1
+check_prog "int a := 1; int b := 2; int* p := &a; *(p - 1) := 7; print(b);" 7
+check_err_msg "int x := 0; int* p := &x; print(p + p);" "two pointers"
+check_err_msg "int x := 0; int* p := &x; print(1 - p);" "subtract a pointer"
+check_err_msg "int* p := 5;" "type mismatch"
+check_err_msg "int x := 0; int y := &x;" "type mismatch"
+check_err_msg "int x := 0; int* p := &x; p := 3;" "type mismatch"
+
 section "assignment syntax"
 check_err_prog "int x = 5;"
 check_err_prog "int x := 5; x = 6;"
