@@ -12,8 +12,16 @@ cc -Wall -Wextra -o nullc main.c || exit 1
 pass=0
 fail=0
 
-ok()  { echo "ok:   $1"; pass=$((pass + 1)); }
-bad() { echo "FAIL: $1"; fail=$((fail + 1)); }
+# output: one line per section; failures always shown. ./test.sh -v shows every test.
+VERBOSE=0; [ "$1" = "-v" ] && VERBOSE=1
+sec=""; sp=0; sf=0
+flush() {
+  [ -z "$sec" ] && return
+  if [ $sf -eq 0 ]; then echo "ok    $sec ($sp)"; else echo "FAIL  $sec ($sp ok, $sf failed)"; fi
+}
+section() { flush; sec="$1"; sp=0; sf=0; [ $VERBOSE -eq 1 ] && echo "== $1 =="; }
+ok()  { [ $VERBOSE -eq 1 ] && echo "  ok:   $1"; pass=$((pass + 1)); sp=$((sp + 1)); }
+bad() { echo "  FAIL: $1"; fail=$((fail + 1)); sf=$((sf + 1)); }
 
 # compile $SRC with nullc and run it in RARS; output goes to stdout.
 # sed drops the "Program terminated by calling exit" line RARS prints
@@ -61,14 +69,14 @@ check_err_msg()  { wrap_body "$1"; _check_msg "prog: $1" "$2"; }
 check_raw()      { wrap_raw "$1"; _check_out "raw: $1" "$2"; }
 check_err_raw()  { wrap_raw "$1"; _check_msg "raw: $1" "$2"; }
 
-echo "== add / sub =="
+section "add / sub"
 check "60 + 7" 67
 check "2 + 3 + 1" 6
 check "1 + 2 + 3 + 4" 10
 check "10 - 3 - 2" 5
 check "10 - 3 + 2" 9
 
-echo "== mul / div / mod, precedence =="
+section "mul / div / mod, precedence"
 check "5 + 10 * 4" 45
 check "1 + 2 * 3" 7
 check "2 * 3 + 4 * 5" 26
@@ -84,7 +92,7 @@ check "-7 % 3" -1
 check "2 * 7 % 4" 2
 check "7 % 4 * 3" 9
 
-echo "== parentheses =="
+section "parentheses"
 check "(1 + 4) * (12 / 4)" 15
 check "(1 + 2) * 3" 9
 check "2 * (3 + 4)" 14
@@ -92,7 +100,7 @@ check "((2))" 2
 check "1 + (2 * (3 + 4))" 15
 check "10 - (3 - 2)" 9
 
-echo "== unary minus =="
+section "unary minus"
 check "-5" -5
 check "3 * -2" -6
 check "-(2 + 3)" -5
@@ -100,7 +108,7 @@ check "- - 4" 4
 check "-2 + 3" 1
 check "1 - -2" 3
 
-echo "== expression errors =="
+section "expression errors"
 check_err "(1 + 2"
 check_err "1 + 2)"
 check_err "-"
@@ -109,7 +117,7 @@ check_err "1 2"
 check_err "1 + "
 check_err "+ 1"
 
-echo "== statements =="
+section "statements"
 check_prog "print(1 + 2); print(6 * 7);" "3
 42"
 check_prog "print(1 + 2);
@@ -126,7 +134,7 @@ check_err_msg "x;" "undeclared variable 'x'"
 check_err_msg "1;" "expected a statement"
 check_err_msg "print(1) @" "unexpected '@'"
 
-echo "== declarations =="
+section "declarations"
 check_prog "int x = 5; print(x);" 5
 check_prog "int a = 6; int b = 7; print(a * b);" 42
 check_prog "int my_var2 = 3; print(-my_var2 * 2);" -6
@@ -143,7 +151,7 @@ check_err_msg "int = 5;" "expected variable name"
 check_err_msg "int x 5;" "expected '='"
 check_err_prog "int x = 5"
 
-echo "== assignment =="
+section "assignment"
 check_prog "int x = 1; x = x + 1; print(x);" 2
 check_prog "int a = 6;
 int b = 7;
@@ -159,7 +167,7 @@ check_err_msg "y = 3;" "undeclared variable 'y'"
 check_err_msg "int x = 1; x 2;" "expected '='"
 check_err_prog "int x = 1; x = 2"
 
-echo "== comparisons =="
+section "comparisons"
 check "1 < 2" 1
 check "2 < 1" 0
 check "2 < 2" 0
@@ -186,7 +194,7 @@ check_err "1 <"
 check_err "< 1"
 check_err "1 ! 2"
 
-echo "== blocks =="
+section "blocks"
 check_prog "{ print(1); print(2); }" "1
 2"
 check_prog "{ }" ""
@@ -197,7 +205,7 @@ check_prog "{ int y = 5; print(y); }" 5
 check_err_msg "{ print(1);" "expected '}'"
 check_err_msg "print(1); }" "expected 'int'"
 
-echo "== if / else =="
+section "if / else"
 check_prog "if (1) print(1);" 1
 check_prog "if (0) print(1);" ""
 check_prog "if (1) print(1); else print(2);" 1
@@ -213,7 +221,7 @@ check_err_msg "if 1 print(1);" "expected '('"
 check_err_msg "if (1 print(1);" "expected ')'"
 check_err_prog "else print(1);"
 
-echo "== while =="
+section "while"
 check_prog "int i = 1; int sum = 0; while (i <= 10) { sum = sum + i; i = i + 1; } print(sum);" 55
 check_prog "while (0) print(1);" ""
 check_prog "int i = 3; while (i > 0) { print(i); i = i - 1; }" "3
@@ -224,7 +232,7 @@ check_prog "int i = 0; int c = 0; while (i < 3) { int j = 0; while (j < 3) { c =
 check_prog "int i = 0; int s = 0; while (i < 10) { if (i % 2 == 0) s = s + i; i = i + 1; } print(s);" 20
 check_err_msg "while 1 print(1);" "expected '('"
 
-echo "== logical =="
+section "logical"
 check "!0" 1
 check "!5" 0
 check "!!7" 1
@@ -242,11 +250,9 @@ check "1 < 2 && 2 < 3" 1
 check "1 != 1 || 2 == 2" 1
 check_prog "int i = 0; while (i < 10 && i != 5) i = i + 1; print(i);" 5
 check_prog "int x = 3; if (!(x == 3)) print(1); else print(2);" 2
-check_err "1 & 2"
-check_err "1 | 2"
 check_err "1 &&"
 
-echo "== functions =="
+section "functions"
 check_raw "int main() { print(42); }" 42
 check_raw "int main() { int x = 3; int y = 4; print(x * y); }" 12
 check_raw "int main() { int a = 1; int b = 2; int c = 3; int d = 4; int e = 5; print(a + b + c + d + e); }" 15
@@ -257,15 +263,8 @@ check_err_raw "print(1);" "expected 'int'"
 check_err_raw "int main() print(1);" "expected '{'"
 check_err_raw "int () { }" "expected function name"
 check_err_raw "int main { }" "expected '('"
-check_raw "int five() { return 5; } int main() { print(five()); }" 5
-check_raw "int two() { return 2; } int main() { print(two() + two() * 3); }" 8
-check_raw "int f() { print(7); } int main() { f(); f(); }" "7
-7"
-check_raw "int main() { return 1; print(2); }" ""
-check_raw "int f() { if (1) return 1; return 2; } int main() { print(f()); }" 1
-check_raw "int g() { int x = 10; return x * 2; } int main() { int x = 1; print(g() + x); }" 21
-check_raw "int a() { return 3; } int b() { return a() + 1; } int main() { print(b()); }" 4
-check_raw "int main() { print(1 + five()); } int five() { return 5; }" 6
+
+section "calls and return"
 check_raw "int five() { return 5; } int main() { print(five()); }" 5
 check_raw "int two() { return 2; } int main() { print(two() + two() * 3); }" 8
 check_raw "int f() { print(7); } int main() { f(); f(); }" "7
@@ -276,6 +275,66 @@ check_raw "int g() { int x = 10; return x * 2; } int main() { int x = 1; print(g
 check_raw "int a() { return 3; } int b() { return a() + 1; } int main() { print(b()); }" 4
 check_raw "int main() { print(1 + five()); } int five() { return 5; }" 6
 
+section "parameters"
+check_raw "int add(int a, int b) { return a + b; } int main() { print(add(2, 3)); }" 5
+check_raw "int sub(int a, int b) { return a - b; } int main() { print(sub(10, 3)); }" 7
+check_raw "int f(int a, int b, int c) { return a * 100 + b * 10 + c; } int main() { print(f(1, 2, 3)); }" 123
+check_raw "int add(int a, int b) { return a + b; } int main() { print(add(add(1, 2), add(3, 4))); }" 10
+check_raw "int inc(int x) { x = x + 1; return x; } int main() { int y = 5; print(inc(y)); print(y); }" "6
+5"
+check_raw "int sq(int x) { int r = x * x; return r; } int main() { print(sq(7)); }" 49
+check_raw "int p(int a) { print(a); } int main() { p(4); p(9); }" "4
+9"
+check_err_raw "int f(int a, int a) { } int main() { }" "redeclared"
+check_err_raw "int f(int a b) { } int main() { }" "expected ')'"
+check_err_raw "int f(a) { } int main() { }" "expected 'int'"
+
+section "milestone: fib"
+check_raw "int fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } int main() { int i = 0; while (i < 10) { print(fib(i)); i = i + 1; } }" "0
+1
+1
+2
+3
+5
+8
+13
+21
+34"
+
+section "bitwise"
+check "6 & 3" 2
+check "6 | 3" 7
+check "6 ^ 3" 5
+check "~0" -1
+check "~5" -6
+check "1 << 4" 16
+check "256 >> 4" 16
+check "-16 >> 2" -4
+check "1 + 1 << 2" 8
+check "1 << 2 + 1" 8
+check "6 & 3 == 2" 1
+check "5 & 3 | 8" 9
+check "1 | 2 ^ 3" 1
+check "!0 & 1" 1
+check_prog "int x = 7; if (x & 1) print(1); else print(0);" 1
+check_prog "int flags = 0; flags = flags | 4; flags = flags | 1; print(flags); flags = flags & ~4; print(flags);" "5
+1"
+check_err "1 <<"
+check_err "~"
+
+section "pointers"
+check_prog "int x = 5; int* p = &x; print(*p);" 5
+check_prog "int x = 5; int* p = &x; x = 9; print(*p);" 9
+check_prog "int x = 5; int* p = &x; int** pp = &p; print(**pp);" 5
+check_prog "int x = 3; print(*&x);" 3
+check_prog "int x = 5; int* p = &x; print(*p + *p);" 10
+check_raw "int g = 4; int main() { int* p = &g; print(*p); }" 4
+check_raw "int get(int* p) { return *p; } int main() { int x = 42; print(get(&x)); }" 42
+check_err_msg "int x = 5; print(*x);" "dereference"
+check_err_msg "print(&5);" "address"
+check_err_msg "int x = 1; print(&(x + 1));" "address"
+
+flush
 echo
 echo "passed: $pass  failed: $fail"
 [ "$fail" -eq 0 ]
