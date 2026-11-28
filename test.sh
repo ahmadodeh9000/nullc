@@ -135,37 +135,37 @@ check_err_msg "1;" "expected a statement"
 check_err_msg "print(1) @" "unexpected '@'"
 
 section "declarations"
-check_prog "int x = 5; print(x);" 5
-check_prog "int a = 6; int b = 7; print(a * b);" 42
-check_prog "int my_var2 = 3; print(-my_var2 * 2);" -6
-check_prog "int _t = 4; print(_t);" 4
-check_prog "int a = 1; int b = 2; int c = 3; print(c); print(a);" "3
+check_prog "int x := 5; print(x);" 5
+check_prog "int a := 6; int b := 7; print(a * b);" 42
+check_prog "int my_var2 := 3; print(-my_var2 * 2);" -6
+check_prog "int _t := 4; print(_t);" 4
+check_prog "int a := 1; int b := 2; int c := 3; print(c); print(a);" "3
 1"
-check_prog "int a = 2; print(a + a * a);" 6
-check_prog "int a = 5; int b = a * 2; print(b);" 10
-check_prog "int ab = 1; int a = 2; print(ab);" 1
+check_prog "int a := 2; print(a + a * a);" 6
+check_prog "int a := 5; int b := a * 2; print(b);" 10
+check_prog "int ab := 1; int a := 2; print(ab);" 1
 check_err_msg "print(y);" "undeclared variable 'y'"
-check_err_msg "int x = 1; int x = 2;" "redeclared"
-check_err_msg "int x = x + 1;" "undeclared variable 'x'"
-check_err_msg "int = 5;" "expected variable name"
-check_err_msg "int x 5;" "expected '='"
-check_err_prog "int x = 5"
+check_err_msg "int x := 1; int x := 2;" "redeclared"
+check_err_msg "int x := x + 1;" "undeclared variable 'x'"
+check_err_msg "int := 5;" "expected variable name"
+check_err_msg "int x 5;" "expected ':='"
+check_err_prog "int x := 5"
 
 section "assignment"
-check_prog "int x = 1; x = x + 1; print(x);" 2
-check_prog "int a = 6;
-int b = 7;
+check_prog "int x := 1; x := x + 1; print(x);" 2
+check_prog "int a := 6;
+int b := 7;
 print(a * b);
-a = a + 1;
+a := a + 1;
 print(a);" "42
 7"
-check_prog "int x = 5; x = -x; print(x);" -5
-check_prog "int a = 10; int b = a; a = 1; print(b); print(a);" "10
+check_prog "int x := 5; x := -x; print(x);" -5
+check_prog "int a := 10; int b := a; a := 1; print(b); print(a);" "10
 1"
-check_prog "int x = 1; x = 2; x = 3; print(x);" 3
-check_err_msg "y = 3;" "undeclared variable 'y'"
-check_err_msg "int x = 1; x 2;" "expected '='"
-check_err_prog "int x = 1; x = 2"
+check_prog "int x := 1; x := 2; x := 3; print(x);" 3
+check_err_msg "y := 3;" "undeclared variable 'y'"
+check_err_msg "int x := 1; x 2;" "expected ':='"
+check_err_prog "int x := 1; x := 2"
 
 section "comparisons"
 check "1 < 2" 1
@@ -188,7 +188,7 @@ check "1 < 2 == 1" 1
 check "(1 < 2) + (3 < 4)" 2
 check "1 < 2 + 3" 1
 check "3 == 1 + 2" 1
-check_prog "int x = 5; print(x >= 5); print(x != 5);" "1
+check_prog "int x := 5; print(x >= 5); print(x != 5);" "1
 0"
 check_err "1 <"
 check_err "< 1"
@@ -199,9 +199,9 @@ check_prog "{ print(1); print(2); }" "1
 2"
 check_prog "{ }" ""
 check_prog "{ { print(3); } }" 3
-check_prog "int x = 1; { x = x + 1; print(x); } print(x);" "2
+check_prog "int x := 1; { x := x + 1; print(x); } print(x);" "2
 2"
-check_prog "{ int y = 5; print(y); }" 5
+check_prog "{ int y := 5; print(y); }" 5
 check_err_msg "{ print(1);" "expected '}'"
 check_err_msg "print(1); }" "expected 'int'"
 
@@ -210,26 +210,26 @@ check_prog "if (1) print(1);" 1
 check_prog "if (0) print(1);" ""
 check_prog "if (1) print(1); else print(2);" 1
 check_prog "if (0) print(1); else print(2);" 2
-check_prog "int x = 5; if (x > 3) { print(1); print(2); }" "1
+check_prog "int x := 5; if (x > 3) { print(1); print(2); }" "1
 2"
-check_prog "int x = 5; if (x == 1) print(1); else if (x == 5) print(5); else print(0);" 5
+check_prog "int x := 5; if (x == 1) print(1); else if (x == 5) print(5); else print(0);" 5
 check_prog "if (1) if (0) print(1); else print(2);" 2
 check_prog "if (1) { if (1) print(1); } if (1) print(2);" "1
 2"
-check_prog "int x = 0; if (1) x = 7; print(x);" 7
+check_prog "int x := 0; if (1) x := 7; print(x);" 7
 check_err_msg "if 1 print(1);" "expected '('"
 check_err_msg "if (1 print(1);" "expected ')'"
 check_err_prog "else print(1);"
 
 section "while"
-check_prog "int i = 1; int sum = 0; while (i <= 10) { sum = sum + i; i = i + 1; } print(sum);" 55
+check_prog "int i := 1; int sum := 0; while (i <= 10) { sum := sum + i; i := i + 1; } print(sum);" 55
 check_prog "while (0) print(1);" ""
-check_prog "int i = 3; while (i > 0) { print(i); i = i - 1; }" "3
+check_prog "int i := 3; while (i > 0) { print(i); i := i - 1; }" "3
 2
 1"
-check_prog "int n = 5; int f = 1; while (n > 1) { f = f * n; n = n - 1; } print(f);" 120
-check_prog "int i = 0; int c = 0; while (i < 3) { int j = 0; while (j < 3) { c = c + 1; j = j + 1; } i = i + 1; } print(c);" 9
-check_prog "int i = 0; int s = 0; while (i < 10) { if (i % 2 == 0) s = s + i; i = i + 1; } print(s);" 20
+check_prog "int n := 5; int f := 1; while (n > 1) { f := f * n; n := n - 1; } print(f);" 120
+check_prog "int i := 0; int c := 0; while (i < 3) { int j := 0; while (j < 3) { c := c + 1; j := j + 1; } i := i + 1; } print(c);" 9
+check_prog "int i := 0; int s := 0; while (i < 10) { if (i % 2 == 0) s := s + i; i := i + 1; } print(s);" 20
 check_err_msg "while 1 print(1);" "expected '('"
 
 section "logical"
@@ -248,17 +248,17 @@ check "1 || 0 && 0" 1
 check "0 && 1 || 1" 1
 check "1 < 2 && 2 < 3" 1
 check "1 != 1 || 2 == 2" 1
-check_prog "int i = 0; while (i < 10 && i != 5) i = i + 1; print(i);" 5
-check_prog "int x = 3; if (!(x == 3)) print(1); else print(2);" 2
+check_prog "int i := 0; while (i < 10 && i != 5) i := i + 1; print(i);" 5
+check_prog "int x := 3; if (!(x == 3)) print(1); else print(2);" 2
 check_err "1 &&"
 
 section "functions"
 check_raw "int main() { print(42); }" 42
-check_raw "int main() { int x = 3; int y = 4; print(x * y); }" 12
-check_raw "int main() { int a = 1; int b = 2; int c = 3; int d = 4; int e = 5; print(a + b + c + d + e); }" 15
+check_raw "int main() { int x := 3; int y := 4; print(x * y); }" 12
+check_raw "int main() { int a := 1; int b := 2; int c := 3; int d := 4; int e := 5; print(a + b + c + d + e); }" 15
 check_raw "int helper() { print(1); } int main() { print(2); }" 2
 check_raw "int main() { print(2); } int helper() { print(1); }" 2
-check_raw "int f() { int a = 9; } int main() { int a = 5; print(a); }" 5
+check_raw "int f() { int a := 9; } int main() { int a := 5; print(a); }" 5
 check_err_raw "print(1);" "expected 'int'"
 check_err_raw "int main() print(1);" "expected '{'"
 check_err_raw "int () { }" "expected function name"
@@ -271,7 +271,7 @@ check_raw "int f() { print(7); } int main() { f(); f(); }" "7
 7"
 check_raw "int main() { return 1; print(2); }" ""
 check_raw "int f() { if (1) return 1; return 2; } int main() { print(f()); }" 1
-check_raw "int g() { int x = 10; return x * 2; } int main() { int x = 1; print(g() + x); }" 21
+check_raw "int g() { int x := 10; return x * 2; } int main() { int x := 1; print(g() + x); }" 21
 check_raw "int a() { return 3; } int b() { return a() + 1; } int main() { print(b()); }" 4
 check_raw "int main() { print(1 + five()); } int five() { return 5; }" 6
 
@@ -280,9 +280,9 @@ check_raw "int add(int a, int b) { return a + b; } int main() { print(add(2, 3))
 check_raw "int sub(int a, int b) { return a - b; } int main() { print(sub(10, 3)); }" 7
 check_raw "int f(int a, int b, int c) { return a * 100 + b * 10 + c; } int main() { print(f(1, 2, 3)); }" 123
 check_raw "int add(int a, int b) { return a + b; } int main() { print(add(add(1, 2), add(3, 4))); }" 10
-check_raw "int inc(int x) { x = x + 1; return x; } int main() { int y = 5; print(inc(y)); print(y); }" "6
+check_raw "int inc(int x) { x := x + 1; return x; } int main() { int y := 5; print(inc(y)); print(y); }" "6
 5"
-check_raw "int sq(int x) { int r = x * x; return r; } int main() { print(sq(7)); }" 49
+check_raw "int sq(int x) { int r := x * x; return r; } int main() { print(sq(7)); }" 49
 check_raw "int p(int a) { print(a); } int main() { p(4); p(9); }" "4
 9"
 check_err_raw "int f(int a, int a) { } int main() { }" "redeclared"
@@ -290,7 +290,7 @@ check_err_raw "int f(int a b) { } int main() { }" "expected ')'"
 check_err_raw "int f(a) { } int main() { }" "expected 'int'"
 
 section "milestone: fib"
-check_raw "int fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } int main() { int i = 0; while (i < 10) { print(fib(i)); i = i + 1; } }" "0
+check_raw "int fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } int main() { int i := 0; while (i < 10) { print(fib(i)); i := i + 1; } }" "0
 1
 1
 2
@@ -316,23 +316,51 @@ check "6 & 3 == 2" 1
 check "5 & 3 | 8" 9
 check "1 | 2 ^ 3" 1
 check "!0 & 1" 1
-check_prog "int x = 7; if (x & 1) print(1); else print(0);" 1
-check_prog "int flags = 0; flags = flags | 4; flags = flags | 1; print(flags); flags = flags & ~4; print(flags);" "5
+check_prog "int x := 7; if (x & 1) print(1); else print(0);" 1
+check_prog "int flags := 0; flags := flags | 4; flags := flags | 1; print(flags); flags := flags & ~4; print(flags);" "5
 1"
 check_err "1 <<"
 check_err "~"
 
+section "globals"
+check_raw "int g := 5; int main() { print(g); }" 5
+check_raw "int g; int main() { print(g); }" 0
+check_raw "int g := -3; int main() { print(g); }" -3
+check_raw "int a := 1; int b := 2; int main() { a := a + b; print(a); print(b); }" "3
+2"
+check_raw "int c := 0; int inc() { c := c + 1; return c; } int main() { inc(); inc(); print(inc()); }" 3
+check_raw "int x := 1; int main() { int x := 2; print(x); }" 2
+check_raw "int x := 1; int f() { return x; } int main() { int x := 9; print(f()); }" 1
+check_raw "int n := 10; int fib(int k) { if (k < 2) return k; return fib(k - 1) + fib(k - 2); } int main() { print(fib(n)); }" 55
+check_err_raw "int g := 1; int g := 2; int main() { }" "redeclared"
+check_err_raw "int g := 1 + 2; int main() { }" "constant"
+check_err_raw "int main() { print(g); } int g := 1;" "undeclared variable 'g'"
+check_err_raw "int g := 1 int main() { }" "expected ';'"
+
 section "pointers"
-check_prog "int x = 5; int* p = &x; print(*p);" 5
-check_prog "int x = 5; int* p = &x; x = 9; print(*p);" 9
-check_prog "int x = 5; int* p = &x; int** pp = &p; print(**pp);" 5
-check_prog "int x = 3; print(*&x);" 3
-check_prog "int x = 5; int* p = &x; print(*p + *p);" 10
-check_raw "int g = 4; int main() { int* p = &g; print(*p); }" 4
-check_raw "int get(int* p) { return *p; } int main() { int x = 42; print(get(&x)); }" 42
-check_err_msg "int x = 5; print(*x);" "dereference"
+check_prog "int x := 5; int* p := &x; print(*p);" 5
+check_prog "int x := 5; int* p := &x; x := 9; print(*p);" 9
+check_prog "int x := 5; int* p := &x; int** pp := &p; print(**pp);" 5
+check_prog "int x := 3; print(*&x);" 3
+check_prog "int x := 5; int* p := &x; print(*p + *p);" 10
+check_raw "int g := 4; int main() { int* p := &g; print(*p); }" 4
+check_raw "int get(int* p) { return *p; } int main() { int x := 42; print(get(&x)); }" 42
+check_err_msg "int x := 5; print(*x);" "dereference"
 check_err_msg "print(&5);" "address"
-check_err_msg "int x = 1; print(&(x + 1));" "address"
+check_err_msg "int x := 1; print(&(x + 1));" "address"
+check_prog "int x := 1; int* p := &x; *p := 7; print(x);" 7
+check_prog "int x := 1; int* p := &x; *p := *p + 10; print(x);" 11
+check_prog "int x := 1; int* p := &x; int** pp := &p; **pp := 9; print(x);" 9
+check_raw "int g := 0; int main() { int* p := &g; *p := 5; print(g); }" 5
+check_raw "int set(int* p, int v) { *p := v; return 0; } int main() { int x := 0; set(&x, 42); print(x); }" 42
+check_raw "int swap(int* a, int* b) { int t := *a; *a := *b; *b := t; return 0; } int main() { int x := 1; int y := 2; swap(&x, &y); print(x); print(y); }" "2
+1"
+check_err_msg "int x := 1; *x := 2;" "dereference"
+
+section "assignment syntax"
+check_err_prog "int x = 5;"
+check_err_prog "int x := 5; x = 6;"
+check_err_prog "int x := 1; if (x = 1) print(1);"
 
 flush
 echo

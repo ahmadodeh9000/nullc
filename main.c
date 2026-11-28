@@ -548,6 +548,8 @@ static struct node_t* new_while(struct node_t* cond, struct node_t* stmts);
 static struct node_t* new_function(struct node_t* bl, const char* name, int len, int n1, int nparams);
 static struct node_t* new_call(const char* name , int len, struct node_t* args, int nargs);
 
+static int size_of(struct type_t* t);
+static int same_type(struct type_t* t1,struct type_t* t2);
 static void expect(struct parser_t* p,enum token_type_t t ,const char* msg);
 static void advance(struct parser_t* p);
 
@@ -573,6 +575,16 @@ static struct node_t* parse_stmt(struct parser_t* p);
 static struct node_t* parse_program(struct parser_t* p);
 static struct node_t* parse_stmt_list(struct parser_t* p, enum token_type_t stop);
 static struct node_t* parse_args(struct parser_t* p, int* args);
+
+static int size_of(struct type_t* t) {
+  if (t->kind == TY_INT || t->kind == TY_PTR) return 4;
+}
+
+static int same_type(struct type_t* t1,struct type_t* t2) {
+  if (t1->kind != t2->kind) return 0;
+  if (t1->kind == TY_PTR)   return same_type(t1,t2);
+  return 1;
+}
 
 static struct type_t* parse_type (struct parser_t* p) {
   expect(p,TOK_INT,"expected 'int'");
@@ -1127,13 +1139,22 @@ static struct node_t* parse_stmt(struct parser_t* p) {
     const char* name = p->curr.name;
     int len = p->curr.len;
     advance(p);
-    expect(p,TOK_ASSIGN, "expected '='");
+    expect(p,TOK_ASSIGN, "expected ':='");
     struct node_t* value = parse_expr(p);
     int offset = declare_var(p,name,len,ty);
     expect(p,TOK_SEMI, "expected ';'");
 
     return new_bin(new_var(offset,ty),value,NODE_ASSIGN);
 
+  }
+
+  if (p->curr.type == TOK_STAR) {
+    struct node_t* target = parse_factor(p);
+    expect(p,TOK_ASSIGN, "expected ':='");
+    struct node_t* v = parse_expr(p);
+    expect(p,TOK_SEMI, "expected ';'");
+
+    return new_bin(target,v,NODE_ASSIGN);
   }
 
   if (p->curr.type == TOK_IDENT) {
@@ -1157,7 +1178,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
       fprintf(stderr, "parse error: undeclared variable '%.*s'\n", tlen, tname);
       exit(1);
     }
-    expect(p, TOK_ASSIGN, "expected '='");
+    expect(p, TOK_ASSIGN, "expected ':='");
     struct node_t* value = parse_expr(p);
     expect(p, TOK_SEMI, "expected ';'");
     return new_bin(target, value, NODE_ASSIGN);
@@ -1416,6 +1437,14 @@ static void emit_stmt(struct node_t* s) {
   }
 
   if (s->type == NODE_ASSIGN) {
+    if (s->left->type == NODE_DEREF) {
+      emit_expr(s->left->left);
+      emit_push();
+      emit_expr(s->right);
+      emit_pop();
+      printf("sw a0, 0(t1)\n");
+      return;
+    }
     emit_expr(s->right);                         
     if (s->left->type == NODE_GVAR) {
       printf("la t0, %.*s\n", s->left->glen, s->left->gname);
