@@ -225,9 +225,21 @@ static struct token_t next_token(struct lexer_t* lx) {
         return tok;
       }
       else {
+        fprintf(stderr, "expected '=='\n");
+        exit(1);
+      }
+    }
+
+    if (c == ':') {
+      if (lx->src[lx->curr_pos +  1] == '=') {
         tok.type = TOK_ASSIGN;
-        lx->curr_pos++;
+        lx->curr_pos += 2;
         return tok;
+      }
+
+      else {
+        fprintf(stderr, "expected ':='\n");
+        exit(1);
       }
     }
 
