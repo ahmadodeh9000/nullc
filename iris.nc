@@ -1,17 +1,14 @@
-int swap(int* a , int* b) {
-    *a := *a ^ *b;
-    *b := *b ^ *a;
-    *a := *a ^ *b;
-
-    return 0;
+int fib(int x) {
+    if (x < 2) return 1;
+    return fib(x - 2) + fib(x - 1);
 }
 
 int main() {
-    int x := 10;
-    int y := 20;
-    print (x);
-    print (y);
-    int z := swap(&x,&y);
-    print (x);
-    print (y);
+    int counter = 0;
+
+    while (counter != 10) {
+        print(fib(counter));
+        counter := counter + 1;
+    }
+
 }

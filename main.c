@@ -75,6 +75,14 @@ struct keyword_t {
   enum token_type_t type;
 };
 
+// TODO: adding types 
+// i8 u8
+// i16 u16
+// i32 u32
+// char* u8*
+//
+
+// lexer helper function
 static const struct keyword_t keywords[] = {
   {"print",TOK_PRINT},
   {"int",TOK_INT},
@@ -225,7 +233,7 @@ static struct token_t next_token(struct lexer_t* lx) {
         return tok;
       }
       else {
-        fprintf(stderr, "expected '=='\n");
+        fprintf(stderr, "expected '==' or ':=' \n");
         exit(1);
       }
     }
@@ -376,7 +384,7 @@ static struct token_t next_token(struct lexer_t* lx) {
 //===============================================     PARSER     ===============================================//
 //==============================================================================================================//
 
-
+//==== types============================================================================== 
 enum type_kind_t {
   TY_INT, 
   TY_PTR,
@@ -400,7 +408,7 @@ static struct type_t* ptr_to (struct type_t* base) {
   return t;
 }
 
-
+//==== vars ===========================================================================
 struct var_t {
   const char* name; // var name
   int len;
@@ -410,6 +418,7 @@ struct var_t {
 };
 
 
+//====== parser main ===================================================================
 struct parser_t {
   struct lexer_t lx;
   struct token_t curr;
@@ -486,6 +495,8 @@ int declare_global(struct parser_t* p, const char* name, int len, int init, stru
   return init;
 }
 
+
+//=== AST ============================================================================
 enum node_type_t {
   NODE_NUM,
   NODE_ADD,
