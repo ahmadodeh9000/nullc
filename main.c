@@ -3352,6 +3352,8 @@ static void c_function(struct parser_t* p, struct json_t* d) {
   const char* q = jstr(jget(d, "type"), "qualType");
   if (!q) return;
   int len = (int)strlen(q), depth = 0, open = -1;
+  const char* attr = strstr(q, " __attribute__");   // e.g. "void (int) __attribute__((noreturn))"
+  if (attr) len = (int)(attr - q);
   for (int i = len - 1; i >= 0; i--) {
     if (q[i] == ')') depth++;
     if (q[i] == '(') { depth--; if (depth == 0) { open = i; break; } }
