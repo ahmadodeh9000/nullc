@@ -1,8 +1,19 @@
-<p align="center"><img src="docs/logo.png" width="160" alt="nullC logo"></p>
-# nullC
+<p align="center">
+  <img src="docs/logo.png" width="280" alt="nullC logo">
+</p>
 
-A small, fast language that looks like C but catches more of your mistakes.
-Strict types, `:=` for assignment, friendly error messages, and C speed through LLVM.
+<h1 align="center">nullC</h1>
+
+<p align="center">
+  A small, fast language that looks like C but catches more of your mistakes.<br>
+  Strict types, <code>:=</code> for assignment, friendly error messages, and C speed through LLVM.
+</p>
+
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="docs/Learn%20nullC%20in%20an%20Afternoon.pdf">Learn it</a> ·
+  <a href="LICENSE">MIT License</a>
+</p>
 
 ```c
 import "std.nc";
@@ -59,4 +70,4 @@ nullc -check hello.nc       # only check for errors
 
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
