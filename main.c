@@ -19,7 +19,26 @@ enum token_type_t{
   TOK_PERCENT,
   TOK_ASSIGN,
 
+  TOK_PLUS_ASSIGN,    // +=
+  TOK_MINUS_ASSIGN,   // -=
+  TOK_STAR_ASSIGN,    // *= 
+  TOK_SLASH_ASSIGN,   // /=
+  TOK_PERCENT_ASSIGN, // %=
+
+
+  TOK_BAND_ASSIGN,    // &=
+  TOK_BOR_ASSIGN,     // |=
+  TOK_BXOR_ASSIGN,    // ^=
+  TOK_BNOT_ASSIGN,    // ~=
+  TOK_INC,
+  TOK_DEC,
+
   TOK_INT,
+
+  TOK_I8, TOK_I16, TOK_I32,
+  TOK_U8, TOK_U16, TOK_U32,
+  TOK_BOOL, TOK_CHAR,
+
   TOK_IDENT,
 
   TOK_LPAREN,
@@ -58,7 +77,7 @@ enum token_type_t{
 
 struct token_t {
   enum token_type_t type;
-  int num_val;
+  long long num_val; 
 
   const char* name;
   int len;
@@ -86,7 +105,14 @@ struct keyword_t {
 static const struct keyword_t keywords[] = {
   {"print",TOK_PRINT},
   {"int",TOK_INT},
-  //{"i32",TOK_INT}, // int alias 
+  {"i32",TOK_I32},
+  {"i16",TOK_I16},
+  {"i8",TOK_I8},
+  {"u32",TOK_U32},
+  {"u16",TOK_U16},
+  {"u8",TOK_U8},
+  {"char",TOK_CHAR},
+  {"bool",TOK_BOOL},
   {"if",TOK_IF},
   {"else",TOK_ELSE},
   {"while",TOK_WHL},
@@ -152,6 +178,7 @@ static struct token_t lex_word(struct lexer_t* lx) {
 
 }
 
+
 static struct token_t next_token(struct lexer_t* lx) {
     struct token_t tok = {0}; 
     char c = lx->src[lx->curr_pos];
@@ -162,29 +189,84 @@ static struct token_t next_token(struct lexer_t* lx) {
     }
 
     if (c == '+') {
+
+      if (lx->src[lx->curr_pos + 1] == '+') {
+        lx->curr_pos += 2;
+        tok.type = TOK_INC;
+        return tok;
+      }
+
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_PLUS_ASSIGN;
+        return tok;
+      }
+
       tok.type = TOK_PLUS;
       lx->curr_pos++;
       return tok;
     }
 
     if (c == '-' ) {
+
+      if (lx->src[lx->curr_pos + 1] == '-') {
+        lx->curr_pos += 2;
+        tok.type = TOK_DEC;
+        return tok;
+      }
+
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_MINUS_ASSIGN;
+        return tok;
+      }
+
       tok.type = TOK_MINUS;
       lx->curr_pos++;
       return tok;
     }
 
     if (c == '*') {
+      
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_STAR_ASSIGN;
+        return tok;
+      }
+
       tok.type = TOK_STAR;
       lx->curr_pos++;
       return tok;
     }
 
     if (c == '/') {
+
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_SLASH_ASSIGN;
+        return tok;
+      }
+
+      if (lx->src[lx->curr_pos + 1] == '/') {
+        while (lx->src[lx->curr_pos] != '\n' && lx->src[lx->curr_pos] != '\0') {
+          lx->curr_pos++;
+        }
+
+        return next_token(lx);
+      }
+
       tok.type = TOK_SLASH;
       lx->curr_pos++;
       return tok;
     }
     if (c == '%') {
+
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_PERCENT_ASSIGN;
+        return tok;
+      }
+
       tok.type = TOK_PERCENT;
       lx->curr_pos++;
       return tok;
@@ -264,7 +346,44 @@ static struct token_t next_token(struct lexer_t* lx) {
       }
     }
 
+
+    // chars 
+    if (c == '\'') {
+      lx->curr_pos++;
+      char ch = lx->src[lx->curr_pos];
+      long long v;
+      
+      if (ch == '\0' || ch == '\n') {fprintf(stderr, "lex error : unterminated char literal\n");exit(1);}
+
+      if (ch == '\\') {                       
+        lx->curr_pos++;
+        char e = lx->src[lx->curr_pos];
+        if      (e == 'n')  v = 10;
+        else if (e == 't')  v = 9;
+        else if (e == '0')  v = 0;
+        else if (e == '\\') v = 92;
+        else if (e == '\'') v = 39;
+        else { fprintf(stderr, "lex error: unknown escape '\\%c'\n", e); exit(1); }
+      } else {
+        v = (unsigned char)ch;
+      }
+
+      lx->curr_pos ++;
+      if (lx->src[lx->curr_pos] != '\'') { fprintf(stderr, "lex error: expected closing '\n"); exit(1); }
+      lx->curr_pos++;
+
+      tok.type = TOK_NUMBER;
+      tok.num_val = v;
+      return tok;
+    }
+
     if (c == '&') {
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_BAND_ASSIGN;
+        return tok;
+      }
+
       if (lx->src[lx->curr_pos + 1] == '&') {
         tok.type = TOK_AND;
         lx->curr_pos += 2;
@@ -282,6 +401,13 @@ static struct token_t next_token(struct lexer_t* lx) {
 
 
    if (c == '|') {
+
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_BOR_ASSIGN;
+        return tok;
+      }
+
       if (lx->src[lx->curr_pos + 1] == '|') {
         tok.type = TOK_OR;
         lx->curr_pos += 2;
@@ -298,12 +424,26 @@ static struct token_t next_token(struct lexer_t* lx) {
     }
     
     if (c == '~') {
+      
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_BNOT_ASSIGN;
+        return tok;
+      }
+
       tok.type = TOK_BNOT;
       lx->curr_pos++;
       return tok;
     }
 
     if (c == '^') {
+      
+      if (lx->src[lx->curr_pos + 1] == '=') {
+        lx->curr_pos += 2;
+        tok.type = TOK_BXOR_ASSIGN;
+        return tok;
+      }
+
       tok.type = TOK_BXOR;
       lx->curr_pos ++;
       return tok;
@@ -351,11 +491,92 @@ static struct token_t next_token(struct lexer_t* lx) {
 
 
     if (isnumber_(c)) {
-      int val = 0;
+      // for da hex numbers
+      if (c == '0' && (lx->src[lx->curr_pos + 1] == 'x' || lx->src[lx->curr_pos + 1] == 'X')) {
+        long long res = 0;
+        int digits = 0;
+        lx->curr_pos += 2;
+        for (;;) {
+          char cc = lx->src[lx->curr_pos];
+          int val = 0;
+
+          if (cc >= '0' && cc <= '9') {
+            val = cc - '0';
+          }
+
+          else if (cc >= 'A' && cc <= 'F') {
+            val = cc - 'A' + 10;
+          }
+
+          else if (cc >= 'a' && cc <= 'f') {
+            val = cc - 'a' + 10;
+          }
+
+          else {
+            break;
+          }
+
+          res = (res * 16) + val;
+          lx->curr_pos++;
+          digits++;
+
+        }
+        
+        if (!digits) {
+          fprintf(stderr, "lexer err");
+          exit(1);
+        }
+
+        if (res > 0xFFFFFFFFLL) { fprintf(stderr, "lex error: number too large\n"); exit(1); } 
+
+        tok.num_val = res;
+        tok.type = TOK_NUMBER;
+        return tok;
+        
+      }
+
+      // for binary numbers (unsigned or signed give the same value so revised it later)
+
+      if (c == '0' && (lx->src[lx->curr_pos + 1] == 'b' || lx->src[lx->curr_pos + 1] == 'B')) {
+        long long res = 0;
+        int digits = 0;
+        lx->curr_pos += 2;
+
+
+        for (;;) {
+          char cc = lx->src[lx->curr_pos];
+
+          if (cc == '0' || cc == '1') {
+            res = (res << 1) | (cc - '0');
+            digits++;
+            lx->curr_pos ++;
+          }
+
+          else {
+            break;
+          }
+          
+
+        }
+
+        if (!digits) {fprintf(stderr, "lex error: could not read binary number\n");exit(1);}
+        if (res > 0xFFFFFFFFLL) {fprintf(stderr, "lex error: number too large\n");exit(1);}
+        
+
+        tok.num_val = res;
+        tok.type = TOK_NUMBER;
+
+        return tok;
+
+
+      }
+
+      long long val = 0; 
       while (isnumber_(lx->src[lx->curr_pos])) {
 
         int c1 = lx->src[lx->curr_pos] - '0';
         val    = val * 10 + c1;
+        if (val > 0xFFFFFFFFLL) { fprintf(stderr, "lex error: number too large\n"); exit(1); } 
 
         lx->curr_pos++;
       }
@@ -371,6 +592,13 @@ static struct token_t next_token(struct lexer_t* lx) {
 
     if (isspace_(c)) {
       lx->curr_pos++;
+      return next_token(lx);
+    }
+
+    if (c == '#') {
+      while (lx->src[lx->curr_pos] != '\n' && lx->src[lx->curr_pos] != '\0') {
+        lx->curr_pos++;
+      }
       return next_token(lx);
     }
     
@@ -392,20 +620,46 @@ enum type_kind_t {
 
 struct type_t {
   enum type_kind_t kind;
+  int size;
+  int is_signed;
   struct type_t* base;
 };
 
-// note: magic shit hahahaha
-static struct type_t ty_int_ = { TY_INT, NULL };
-static struct type_t* ty_int = &ty_int_;       // one shared "int" type
+
+static struct type_t ty_i8_  = { TY_INT, 1, 1, NULL };
+static struct type_t* ty_i8  = &ty_i8_;
+static struct type_t ty_i16_  = { TY_INT, 2, 1, NULL };
+static struct type_t* ty_i16  = &ty_i16_;
+static struct type_t ty_i32_  = { TY_INT, 4, 1, NULL };
+static struct type_t* ty_i32  = &ty_i32_;
+
+static struct type_t ty_u8_  = { TY_INT, 1, 0, NULL };
+static struct type_t* ty_u8  = &ty_u8_;
+static struct type_t ty_u16_  = { TY_INT, 2, 0, NULL };
+static struct type_t* ty_u16  = &ty_u16_;
+static struct type_t ty_u32_  = { TY_INT, 4, 0, NULL };
+static struct type_t* ty_u32  = &ty_u32_;
+
+static struct type_t ty_bool_ = {TY_INT,1,0,NULL}; // same as u8
+static struct type_t* ty_bool  = &ty_bool_;
+
+static struct type_t* ty_int = &ty_i32_;
 
 static struct type_t* ptr_to (struct type_t* base) {
   struct type_t* t = calloc(1, sizeof(struct type_t));
 
   t->kind = TY_PTR;
   t->base = base;
+  t->size = 4;
+  t->is_signed = 0; 
 
   return t;
+}
+
+
+static int is_type_tok(int t) {
+  return t == TOK_INT || t == TOK_I8 || t == TOK_I16 || t == TOK_I32 ||
+  t == TOK_U8 || t == TOK_U16 || t == TOK_U32 || t == TOK_BOOL || t == TOK_CHAR; 
 }
 
 //==== vars ===========================================================================
@@ -418,6 +672,14 @@ struct var_t {
 };
 
 
+struct func_t {
+  const char* name;
+  int len;
+  struct type_t* ret;
+  int nparams;
+  struct type_t* params[8];
+};
+
 //====== parser main ===================================================================
 struct parser_t {
   struct lexer_t lx;
@@ -427,6 +689,9 @@ struct parser_t {
   int nvars;
   struct var_t globals[64];
   int nglobals;
+  struct func_t funcs[64];  
+  int nfuncs;               
+  struct type_t* cur_ret;  
 };
 
 struct var_t* find_var(struct parser_t* p, const char* name, int len) {
@@ -456,7 +721,7 @@ struct var_t* find_global(struct parser_t* p, const char* name, int len) {
 
 int declare_var(struct parser_t* p, const char* name, int len, struct type_t* ty) {
   if (find_var(p,name,len) != NULL) {
-    fprintf(stderr,"redeclared var name, use another name\n");
+    fprintf(stderr,"redeclared var name '%s', use another name\n",name);
     exit(1);
   }
 
@@ -477,7 +742,7 @@ int declare_var(struct parser_t* p, const char* name, int len, struct type_t* ty
 
 int declare_global(struct parser_t* p, const char* name, int len, int init, struct type_t* ty) {
   if (find_global(p,name,len) != NULL) {
-    fprintf(stderr,"redeclared var name, use another name\n");
+    fprintf(stderr,"redeclared var name '%s', use another name\n",name);
     exit(1);
   }
 
@@ -532,6 +797,7 @@ enum node_type_t {
   NODE_CALL,
   NODE_RET,
   NODE_BLOCK,
+  NODE_CAST,
 };
 
 struct node_t {
@@ -539,7 +805,7 @@ struct node_t {
   struct node_t* next;
   struct type_t* ty;
   union {
-    int num_val;    // when type = node num
+    long long num_val;    // when type = node num
     int offset; // when type is var
     struct { struct node_t *left, *right; } ;
     struct { struct node_t *cond, *then, *els; }; // left is cond, r is stmt, and els is else
@@ -551,8 +817,9 @@ struct node_t {
 };
 
 // parse functions defs
+static struct node_t* new_arith(struct node_t* l, struct node_t* r, enum node_type_t t);
 static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_t t);
-static struct node_t* new_num(int val);
+static struct node_t* new_num(long long val);
 static struct node_t* new_var(int offset,struct type_t* ty);
 static struct node_t* new_if(struct node_t* cond, struct node_t* stmt, struct node_t* els);
 static struct node_t* new_while(struct node_t* cond, struct node_t* stmts);
@@ -560,6 +827,7 @@ static struct node_t* new_function(struct node_t* bl, const char* name, int len,
 static struct node_t* new_call(const char* name , int len, struct node_t* args, int nargs);
 
 static int size_of(struct type_t* t);
+static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* target);
 static int same_type(struct type_t* t1,struct type_t* t2);
 static void expect(struct parser_t* p,enum token_type_t t ,const char* msg);
 static void advance(struct parser_t* p);
@@ -575,7 +843,7 @@ static struct type_t* parse_type (struct parser_t* p);
 
 static struct node_t* parse_or(struct parser_t* p);
 static struct node_t* parse_top_lvl(struct parser_t* p);
-static struct node_t* parse_func_rest(struct parser_t* p, const char* fname, const int tlen);
+static struct node_t* parse_func_rest(struct parser_t* p, const char* fname, const int tlen, struct type_t* ret);
 static struct node_t* parse_factor (struct parser_t* p) ;
 static struct node_t* parse_term(struct parser_t* p);
 static struct node_t* parse_add(struct parser_t* p) ;
@@ -586,21 +854,41 @@ static struct node_t* parse_stmt(struct parser_t* p);
 static struct node_t* parse_program(struct parser_t* p);
 static struct node_t* parse_stmt_list(struct parser_t* p, enum token_type_t stop);
 static struct node_t* parse_args(struct parser_t* p, int* args);
+static void check_assign(struct type_t* target, struct node_t* value);
+static struct node_t* make_call(struct parser_t* p, const char* name, int len, struct node_t* args, int nargs);
 
 static int size_of(struct type_t* t) {
-  (void)t;
-  return 4;
+  return t->size;
 }
 
 static int same_type(struct type_t* t1,struct type_t* t2) {
   if (t1->kind != t2->kind) return 0;
   if (t1->kind == TY_PTR)   return same_type(t1->base,t2->base);
-  return 1;
+  return t1 == t2;
 }
 
 static struct type_t* parse_type (struct parser_t* p) {
-  expect(p,TOK_INT,"expected 'int'");
+ // expect(p,TOK_INT,"expected 'int'");
+ if (!is_type_tok(p->curr.type)) {
+  fprintf(stderr, "parse error: expected a type\n");
+  exit(1);
+ }
+
   struct type_t* t = ty_int;
+  switch(p->curr.type) {
+    case TOK_INT:
+    case TOK_I32: t = ty_i32; break;
+    case TOK_I16: t = ty_i16; break;
+    case TOK_I8: t = ty_i8;   break;
+    case TOK_U32: t = ty_u32; break;
+    case TOK_U16: t = ty_u16; break;
+    case TOK_CHAR: 
+    case TOK_U8: t = ty_u8;   break;
+    case TOK_BOOL: t = ty_bool; break;
+    default: break;
+  }
+
+  advance(p);
 
   // self note: this is for evil ptrs like int *******fuck me;
   while (p->curr.type == TOK_STAR) {
@@ -628,6 +916,113 @@ static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_
   n->right = r;
   n->ty = ty_int;
 
+  return n;
+}
+
+static int is_lit(struct node_t* n) {
+  return n->type == NODE_NUM;
+}
+
+static int lit_fits(long long v, struct type_t* t) {
+  if (t->kind == TY_PTR) return v == 0;
+  if (t == ty_bool)      return v == 0 || v == 1;
+  int bits = t->size * 8;
+  if (t->is_signed) return v >= -(1LL << (bits - 1)) && v <= (1LL << (bits - 1)) - 1;
+  return v >= 0 && v <= (1LL << bits) - 1;
+}
+
+static void check_lit(long long v, struct type_t* t) {
+  if (!lit_fits(v, t)) {
+    fprintf(stderr, "parse error: literal %lld does not fit the type\n", v);
+    exit(1);
+  }
+}
+
+static struct node_t* fold(struct node_t* l, struct node_t* r, enum node_type_t t) {
+  if (!is_lit(l) || (r && !is_lit(r))) return NULL;
+  long long a = l->num_val, b = r ? r->num_val : 0, v;
+  switch (t) {
+    case NODE_NEG:  v = -a; break;
+    case NODE_BNOT: v = ~a; break;
+    case NODE_ADD:  v = a + b; break;
+    case NODE_SUB:  v = a - b; break;
+    case NODE_MUL:  if (__builtin_mul_overflow(a, b, &v)) v = 1LL << 40; break;
+    case NODE_DIV:  if (b == 0) return NULL; v = a / b; break;
+    case NODE_MOD:  if (b == 0) return NULL; v = a % b; break;
+    case NODE_BAND: v = a & b; break;
+    case NODE_BOR:  v = a | b; break;
+    case NODE_BXOR: v = a ^ b; break;
+    case NODE_SLL:  if (b < 0 || b > 32) return NULL; v = a << b; break;
+    case NODE_SRA:  if (b < 0 || b > 32) return NULL; v = a >> b; break;
+    default: return NULL;
+  }
+  if (v < -(1LL << 32) || v > 0xFFFFFFFFLL) {
+    fprintf(stderr, "parse error: constant overflow\n");
+    exit(1);
+  }
+  return new_num(v);
+}
+
+
+static struct node_t* new_arith(struct node_t* l, struct node_t* r, enum node_type_t t) {
+  struct node_t* f = fold(l, r, t);
+  if (f) return f;
+
+  if (l->ty->kind != TY_INT || (r && r->ty->kind != TY_INT)) {
+    fprintf(stderr, "parse error: invalid operands (pointer)\n");
+    exit(1);
+  }
+
+  struct type_t* ty;
+  if (!r || t == NODE_SLL || t == NODE_SRA) {
+    ty = is_lit(l) ? ty_int : l->ty;
+  } else if (is_lit(l)) {
+    check_lit(l->num_val, r->ty);
+    ty = r->ty;
+  } else if (is_lit(r)) {
+    check_lit(r->num_val, l->ty);
+    ty = l->ty;
+  } else if (!same_type(l->ty, r->ty)) {
+    fprintf(stderr, "parse error: type mismatch, mixing types needs a cast\n");
+    exit(1);
+  } else {
+    ty = l->ty;
+  }
+
+  if (ty == ty_bool && t != NODE_BAND && t != NODE_BOR && t != NODE_BXOR) {
+    fprintf(stderr, "parse error: arithmetic on bool\n");
+    exit(1);
+  }
+
+  struct node_t* n = new_bin(l, r, t);
+  n->ty = ty;
+  return n;
+}
+
+static struct node_t* new_cmp(struct node_t* l, struct node_t* r, enum node_type_t t) {
+  int lp = l->ty->kind == TY_PTR, rp = r->ty->kind == TY_PTR;
+  if (lp || rp) {
+    int ok = (lp && rp && same_type(l->ty, r->ty)) ||
+             (lp && is_lit(r) && r->num_val == 0) ||
+             (rp && is_lit(l) && l->num_val == 0);
+    if (!ok) { fprintf(stderr, "parse error: type mismatch in comparison\n"); exit(1); }
+  } else if (is_lit(l) && !is_lit(r)) {
+    check_lit(l->num_val, r->ty);
+  } else if (is_lit(r) && !is_lit(l)) {
+    check_lit(r->num_val, l->ty);
+  } else if (!is_lit(l) && !same_type(l->ty, r->ty)) {
+    fprintf(stderr, "parse error: type mismatch in comparison, use a cast\n");
+    exit(1);
+  }
+  struct node_t* n = new_bin(l, r, t);
+  n->ty = ty_bool;
+  return n;
+}
+
+
+static struct node_t* new_logic(struct node_t* l, struct node_t* r, enum node_type_t t) {
+  struct node_t* n = new_bin(l, r, t);
+  n->ty = ty_bool;
   return n;
 }
 
@@ -674,7 +1069,25 @@ static struct node_t* new_call(const char* name , int len, struct node_t* args, 
   return node;
 }
 
-static struct node_t* new_num(int val) {
+
+static struct node_t* make_call(struct parser_t* p, const char* name, int len, struct node_t* args, int nargs) {
+  struct node_t* n = new_call(name, len, args, nargs);
+  for (int i = 0; i < p->nfuncs; i++) {
+    struct func_t* f = &p->funcs[i];
+    if (f->len != len || strncmp(f->name, name, len) != 0) continue;
+    if (f->nparams != nargs) {
+      fprintf(stderr, "parse error: '%.*s' expects %d arguments, got %d\n", len, name, f->nparams, nargs);
+      exit(1);
+    }
+    int k = 0;
+    for (struct node_t* a = args; a != NULL; a = a->next) check_assign(f->params[k++], a);
+    n->ty = f->ret;
+    break;
+  }
+  return n;
+}
+
+static struct node_t* new_num(long long val) { 
   struct node_t* n = calloc(1,sizeof(struct node_t));
   n->type = NODE_NUM;
   n->num_val = val;
@@ -744,7 +1157,7 @@ static void expect(struct parser_t* p,enum token_type_t t, const char* msg){
   advance(p);
 }
 
-static struct node_t* parse_func_rest(struct parser_t* p, const char* tname , int tlen) {
+static struct node_t* parse_func_rest(struct parser_t* p, const char* tname , int tlen, struct type_t* ret) { 
 
   expect(p, TOK_LPAREN, "expected '('");
   p->nvars = 0;
@@ -767,6 +1180,22 @@ static struct node_t* parse_func_rest(struct parser_t* p, const char* tname , in
 
   expect(p, TOK_RPAREN, "expected ')'");
 
+
+  if (nparams > 8) { fprintf(stderr, "too many params (max 8)\n"); exit(1); }
+  if (p->nfuncs == 64) { fprintf(stderr, "too many functions\n"); exit(1); }
+  for (int i = 0; i < p->nfuncs; i++) {
+    if (p->funcs[i].len == tlen && strncmp(p->funcs[i].name, tname, tlen) == 0) {
+      fprintf(stderr, "redefined function '%.*s'\n", tlen, tname);
+      exit(1);
+    }
+  }
+  struct func_t* f = &p->funcs[p->nfuncs++];
+  f->name = tname;
+  f->len = tlen;
+  f->ret = ret;
+  f->nparams = nparams;
+  for (int i = 0; i < nparams; i++) f->params[i] = p->vars[i].ty;
+  p->cur_ret = ret;
 
   if (p->curr.type != TOK_LBRACE) {
     fprintf(stderr,"expected '{'\n");
@@ -794,7 +1223,7 @@ static struct node_t* parse_top_lvl(struct parser_t* p) {
 
   // means a function
   if (p->curr.type == TOK_LPAREN) {
-    return parse_func_rest(p,tname,tlen);
+    return parse_func_rest(p,tname,tlen,ty); 
   }
 
   if (p->curr.type != TOK_ASSIGN && p->curr.type != TOK_SEMI) {
@@ -812,9 +1241,10 @@ static struct node_t* parse_top_lvl(struct parser_t* p) {
     if (p->curr.type == TOK_MINUS) {sign = -1;advance(p);}
     if (p->curr.type != TOK_NUMBER) {fprintf(stderr,"parse error: global initializer must be a constant\n");exit(1);}
 
-    value = sign * p->curr.num_val;
+    check_lit(sign * p->curr.num_val, ty);
+    value = (int)(sign * p->curr.num_val); 
     advance(p);
-    if (p->curr.type != TOK_SEMI && p->curr.type != TOK_INT && p->curr.type != TOK_EOF) {fprintf(stderr,"parse error: global initializer must be a constant\n");exit(1);}
+    if (p->curr.type != TOK_SEMI && !is_type_tok(p->curr.type)  && p->curr.type != TOK_EOF) {fprintf(stderr,"parse error: global initializer must be a constant\n");exit(1);}
 
   }
   expect(p,TOK_SEMI,"expected ';'");
@@ -839,7 +1269,7 @@ static struct node_t* parse_factor (struct parser_t* p) {
     if (p->curr.type == TOK_LPAREN) {
       int n;
       struct node_t* args = parse_args(p, &n);
-      return new_call(tname, tlen, args, n);
+      return make_call(p, tname, tlen, args, n); 
     }
 
     struct var_t* v = find_var(p, tname, tlen);
@@ -856,24 +1286,35 @@ static struct node_t* parse_factor (struct parser_t* p) {
     advance(p);
     struct node_t* child = parse_factor(p);
     
-    return new_bin(child, NULL, NODE_NEG);
+    return new_arith(child, NULL, NODE_NEG); 
   }
 
   if (p->curr.type == TOK_NOT) {
     advance(p);
     struct node_t* child = parse_factor(p);
 
-    return new_bin(child, NULL, NODE_NOT);
+    return new_logic(child, NULL, NODE_NOT);
   }
 
   if (p->curr.type == TOK_BNOT) {
     advance(p);
     struct node_t* child = parse_factor(p);
-    return new_bin(child,NULL,NODE_BNOT);
+    return new_arith(child,NULL,NODE_BNOT); 
   }
 
   if (p->curr.type == TOK_LPAREN) {
     advance(p);
+
+   
+    if (is_type_tok(p->curr.type)) {
+      struct type_t* ty = parse_type(p);
+      expect(p, TOK_RPAREN, "expected ')' after cast type");
+      struct node_t* child = parse_factor(p);
+      struct node_t* c = new_bin(child, NULL, NODE_CAST);
+      c->ty = ty;
+      return c;
+    }
+
     struct node_t* n = parse_expr(p);
     if (p->curr.type != TOK_RPAREN) {
       fprintf(stderr,"expected ')'\n");
@@ -914,7 +1355,7 @@ static struct node_t* parse_factor (struct parser_t* p) {
 
 
 static struct node_t* make_add(struct node_t* l, struct node_t* r) {
-  if (l->ty->kind == TY_INT && r->ty->kind == TY_INT) return new_bin(l, r, NODE_ADD);
+  if (l->ty->kind == TY_INT && r->ty->kind == TY_INT) return new_arith(l, r, NODE_ADD);
   if (l->ty->kind == TY_INT && r->ty->kind == TY_PTR) { struct node_t* t = l; l = r; r = t; }
   if (r->ty->kind == TY_PTR) {
     fprintf(stderr, "parse error: cannot add two pointers\n");
@@ -927,7 +1368,7 @@ static struct node_t* make_add(struct node_t* l, struct node_t* r) {
 }
 
 static struct node_t* make_sub(struct node_t* l, struct node_t* r) {
-  if (l->ty->kind == TY_INT && r->ty->kind == TY_INT) return new_bin(l, r, NODE_SUB);
+  if (l->ty->kind == TY_INT && r->ty->kind == TY_INT) return new_arith(l, r, NODE_SUB);
   if (l->ty->kind == TY_INT && r->ty->kind == TY_PTR) {
     fprintf(stderr, "parse error: cannot subtract a pointer from an int\n");
     exit(1);
@@ -942,9 +1383,43 @@ static struct node_t* make_sub(struct node_t* l, struct node_t* r) {
   return new_bin(bytes, new_num(size_of(l->ty->base)), NODE_DIV);
 }
 
+static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* target) {
+  enum token_type_t op = p->curr.type;
+
+  if (op == TOK_ASSIGN) {
+    advance(p);
+    return parse_expr(p);
+  }
+
+  if (op == TOK_INC) { advance(p); return make_add(target, new_num(1)); }
+  if (op == TOK_DEC) { advance(p); return make_sub(target, new_num(1)); }
+
+  if (op != TOK_PLUS_ASSIGN && op != TOK_MINUS_ASSIGN && op != TOK_STAR_ASSIGN &&
+      op != TOK_SLASH_ASSIGN && op != TOK_PERCENT_ASSIGN && op != TOK_BAND_ASSIGN &&
+      op != TOK_BOR_ASSIGN && op != TOK_BXOR_ASSIGN) {
+    fprintf(stderr, "expected ':='\n");
+    exit(1);
+  }
+
+  advance(p);
+  struct node_t* r = parse_expr(p);
+
+  switch (op) {
+    case TOK_PLUS_ASSIGN:    return make_add(target, r);
+    case TOK_MINUS_ASSIGN:   return make_sub(target, r);
+    case TOK_STAR_ASSIGN:    return new_arith(target, r, NODE_MUL);
+    case TOK_SLASH_ASSIGN:   return new_arith(target, r, NODE_DIV);
+    case TOK_PERCENT_ASSIGN: return new_arith(target, r, NODE_MOD);
+    case TOK_BAND_ASSIGN:    return new_arith(target, r, NODE_BAND);
+    case TOK_BOR_ASSIGN:     return new_arith(target, r, NODE_BOR);
+    default:                 return new_arith(target, r, NODE_BXOR);
+  }
+}
+
 static void check_assign(struct type_t* target, struct node_t* value) {
   if (same_type(target, value->ty)) return;
   if (target->kind == TY_PTR && value->type == NODE_NUM && value->num_val == 0) return;
+  if (target->kind == TY_INT && is_lit(value)) { check_lit(value->num_val, target); return; }
   fprintf(stderr, "parse error: type mismatch\n");
   exit(1);
 }
@@ -956,9 +1431,9 @@ static struct node_t* parse_term(struct parser_t* p) {
     advance(p);
 
     struct node_t* right = parse_factor(p);
-    if (op == TOK_STAR)     left = new_bin(left,right,NODE_MUL);
-    if (op == TOK_SLASH)    left = new_bin(left,right,NODE_DIV);
-    if (op == TOK_PERCENT)  left = new_bin(left,right,NODE_MOD);
+    if (op == TOK_STAR)     left = new_arith(left,right,NODE_MUL);
+    if (op == TOK_SLASH)    left = new_arith(left,right,NODE_DIV);
+    if (op == TOK_PERCENT)  left = new_arith(left,right,NODE_MOD);
   }
 
   return left;
@@ -1002,8 +1477,8 @@ static struct node_t* parse_shift(struct parser_t* p) {
     advance(p);
 
     struct node_t* right = parse_add(p);
-    if (op == TOK_BRSHIFT)  left = new_bin(left,right,NODE_SRA);
-    if (op == TOK_BLSHIFT) left = new_bin(left,right,NODE_SLL);
+    if (op == TOK_BRSHIFT)  left = new_arith(left,right,NODE_SRA);
+    if (op == TOK_BLSHIFT) left = new_arith(left,right,NODE_SLL);
     
 
   }
@@ -1018,7 +1493,7 @@ static struct node_t* parse_band(struct parser_t* p) {
   while (p->curr.type == TOK_BAND) {
     advance(p);
     struct node_t* r = parse_shift(p);
-    left = new_bin(left, r, NODE_BAND);
+    left = new_arith(left, r, NODE_BAND);
   }
 
   return left;
@@ -1030,7 +1505,7 @@ static struct node_t* parse_bor(struct parser_t* p) {
   while (p->curr.type == TOK_BOR) {
     advance(p);
     struct node_t* r = parse_bxor(p);
-    left = new_bin(left, r, NODE_BOR);
+    left = new_arith(left, r, NODE_BOR);
   }
 
   return left;
@@ -1041,7 +1516,7 @@ static struct node_t* parse_bxor(struct parser_t* p) {
   while (p->curr.type == TOK_BXOR) {
     advance(p);
     struct node_t* r = parse_band(p);
-    left = new_bin(left, r, NODE_BXOR);
+    left = new_arith(left, r, NODE_BXOR);
   }
 
   return left;
@@ -1054,8 +1529,8 @@ static struct node_t* parse_equality(struct parser_t* p) {
     enum token_type_t op = p->curr.type;
     advance(p);
     struct node_t* right = parse_relational(p);
-    if (op == TOK_EQ) left = new_bin(left,right,NODE_EQ);
-    if (op == TOK_NE) left = new_bin(left,right,NODE_NE);
+    if (op == TOK_EQ) left = new_cmp(left,right,NODE_EQ);
+    if (op == TOK_NE) left = new_cmp(left,right,NODE_NE);
   }
 
   return left;
@@ -1074,10 +1549,10 @@ static struct node_t* parse_relational(struct parser_t* p) {
     enum token_type_t op = p->curr.type;
     advance(p);
     struct node_t* right = parse_bor(p);
-    if (op == TOK_GT) left = new_bin(left,right,NODE_GT);
-    if (op == TOK_GE) left = new_bin(left,right,NODE_GE);
-    if (op == TOK_LT) left = new_bin(left,right,NODE_LT);
-    if (op == TOK_LE) left = new_bin(left,right,NODE_LE);
+    if (op == TOK_GT) left = new_cmp(left,right,NODE_GT);
+    if (op == TOK_GE) left = new_cmp(left,right,NODE_GE);
+    if (op == TOK_LT) left = new_cmp(left,right,NODE_LT);
+    if (op == TOK_LE) left = new_cmp(left,right,NODE_LE);
   }
 
   return left;
@@ -1164,6 +1639,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
     advance(p);
     struct node_t* val = parse_expr(p);
     expect(p,TOK_SEMI,"expected ';'");
+    check_assign(p->cur_ret, val);
     return new_bin(val,NULL,NODE_RET);
   }
 
@@ -1177,7 +1653,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
     return new_while(cond,stmt);
   }
 
-  if (p->curr.type == TOK_INT) {
+  if (is_type_tok(p->curr.type)) {
     struct type_t* ty = parse_type(p);
     if (p->curr.type != TOK_IDENT) {
       fprintf(stderr,"expected variable name\n");
@@ -1199,8 +1675,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
 
   if (p->curr.type == TOK_STAR) {
     struct node_t* target = parse_factor(p);
-    expect(p,TOK_ASSIGN, "expected ':='");
-    struct node_t* v = parse_expr(p);
+    struct node_t* v = parse_assign_value(p, target);
     expect(p,TOK_SEMI, "expected ';'");
     check_assign(target->ty, v);
 
@@ -1216,7 +1691,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
       int n;
       struct node_t* args = parse_args(p, &n);
       expect(p, TOK_SEMI, "expected ';'");
-      return new_call(tname, tlen, args, n);
+      return make_call(p, tname, tlen, args, n);
     }
 
     struct node_t* target;
@@ -1228,8 +1703,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
       fprintf(stderr, "parse error: undeclared variable '%.*s'\n", tlen, tname);
       exit(1);
     }
-    expect(p, TOK_ASSIGN, "expected ':='");
-    struct node_t* value = parse_expr(p);
+    struct node_t* value = parse_assign_value(p, target);
     expect(p, TOK_SEMI, "expected ';'");
     check_assign(target->ty, value);
     return new_bin(target, value, NODE_ASSIGN);
@@ -1247,7 +1721,7 @@ static struct node_t* parse_and(struct parser_t* p) {
   while (p->curr.type == TOK_AND) {
     advance(p);
     struct node_t* right = parse_equality(p);
-    left = new_bin(left, right, NODE_AND);
+    left = new_logic(left, right, NODE_AND);
   }
 
   return left;
@@ -1259,7 +1733,7 @@ static struct node_t* parse_or (struct parser_t* p) {
   while (p->curr.type == TOK_OR) {
     advance(p);
     struct node_t* right = parse_and(p);
-    left = new_bin(left , right , NODE_OR);
+    left = new_logic(left , right , NODE_OR);
   }
 
   return left;
@@ -1275,6 +1749,52 @@ static struct node_t* parse_expr(struct parser_t* p) {
 //==============================================================================================================//
 //===============================================     EMITTER    ===============================================//
 //==============================================================================================================//
+
+// emitters helpers
+// returns "lb", "lbu", "lh", "lhu" or "lw"
+static const char* load_ins(struct type_t* t)  { 
+  if (t->is_signed) {
+    switch (t->size) {
+      case 1: return "lb";
+      case 2: return "lh";
+      case 4: return "lw";
+      default: fprintf(stderr, "super duper error go fuck urself ahmad\n"); exit(1);
+    }
+  }
+
+  else {
+    switch (t->size) {
+      case 1: return "lbu";
+      case 2: return "lhu";
+      case 4: return "lw"; // well its stay the same signed or unsigned but what the fuck lol
+      default: fprintf(stderr, "super duper error go fuck urself ahmad\n"); exit(1);
+    }
+  }
+}
+
+// returns "sb" "sh" "sw"
+static const char* store_ins(struct type_t* t) { 
+  switch (t->size) {
+    case 1: return "sb";
+    case 2: return "sh";
+    case 4: return "sw";
+    default: fprintf(stderr, "super duper error go fuck urself ahmad\n"); exit(1);
+  }
+}  
+
+static int is_unsigned(struct type_t* t) {
+  return t->kind == TY_PTR || (t->size == 4 && !t->is_signed);
+}
+
+static void emit_trunc(struct type_t* t) {
+  if (t->kind != TY_INT || t->size == 4) return;
+  if (t == ty_bool) { printf("snez a0, a0\n"); return; }
+  int sh = 32 - 8 * t->size;
+  if (!t->is_signed && t->size == 1) { printf("andi a0, a0, 255\n"); return; }
+  printf("slli a0, a0, %d\n", sh);
+  printf("%s a0, a0, %d\n", t->is_signed ? "srai" : "srli", sh);
+}
+
 
 static int label_count = 0;
 static const char* cur_fname;
@@ -1317,19 +1837,20 @@ static void emit_expr(struct node_t* n) {
 
   
   if (n->type == NODE_NUM) {
-    printf("li a0,%d\n",n->num_val);
+    printf("li a0,%d\n",(int)n->num_val);
     return;
   }
 
   if (n->type == NODE_NEG) {
     emit_expr(n->left);
     printf("sub a0, zero, a0\n");
+    emit_trunc(n->ty);
     return;
   }
 
   if (n->type == NODE_GVAR) {
     printf("la t0, %.*s\n",n->glen,n->gname); // load addr to temp reg
-    printf("lw a0, 0(t0)\n"); // load word to reg
+    printf("%s a0, 0(t0)\n",load_ins(n->ty)); // load word to reg
     return;
   }
 
@@ -1343,7 +1864,7 @@ static void emit_expr(struct node_t* n) {
 
   if (n->type == NODE_DEREF) {                      // load FROM an address
     emit_expr(n->left);                             
-    printf("lw a0, 0(a0)\n");
+    printf("%s a0, 0(a0)\n",load_ins(n->ty));
     return;
   }
 
@@ -1378,9 +1899,16 @@ static void emit_expr(struct node_t* n) {
   if (n->type == NODE_BNOT) {
     emit_expr(n->left);
     printf("not a0, a0\n");
+    emit_trunc(n->ty);
     return;
   }
 
+
+  if (n->type == NODE_CAST) {
+    emit_expr(n->left);
+    emit_trunc(n->ty);
+    return;
+  }
 
   if (n->type == NODE_CALL) {
     
@@ -1399,12 +1927,13 @@ static void emit_expr(struct node_t* n) {
   }
   
   if (n->type == NODE_VAR) {
-    printf("lw a0, %d(s0)\n",n->offset);
+    printf("%s a0, %d(s0)\n",load_ins(n->ty),n->offset);
     return;
   }
   emit_bin(n);
   
   const char* instr;
+  int u = is_unsigned(n->left->ty) || is_unsigned(n->right->ty);
   
   switch (n->type) {
     case NODE_ADD:
@@ -1417,10 +1946,10 @@ static void emit_expr(struct node_t* n) {
       instr = "mul";
       break;
     case NODE_DIV:
-      instr = "div";
+      instr = u ? "divu" : "div";
       break;
     case NODE_MOD:
-      instr = "rem";
+      instr = u ? "remu" : "rem";
       break;
     case NODE_BOR: 
       instr = "or";
@@ -1435,23 +1964,23 @@ static void emit_expr(struct node_t* n) {
       instr = "sll";
       break;
     case NODE_SRA:
-      instr = "sra";
+      instr = is_unsigned(n->left->ty) ? "srl" : "sra";
       break;
     case NODE_LT: {
-      printf("slt a0, t1, a0\n");
+      printf("%s a0, t1, a0\n", u ? "sltu" : "slt");
       return;
     }
     case NODE_GT: {
-      printf("slt a0,a0, t1\n");
+      printf("%s a0,a0, t1\n", u ? "sltu" : "slt");
       return;
     }
     case NODE_LE: {
-      printf("slt a0, a0, t1\n");
+      printf("%s a0, a0, t1\n", u ? "sltu" : "slt");
       printf("xori a0, a0, 1\n");
       return;
     }
     case NODE_GE: {
-      printf("slt a0, t1, a0\n");
+      printf("%s a0, t1, a0\n", u ? "sltu" : "slt");
       printf("xori a0, a0, 1\n");
       return;
     }
@@ -1472,6 +2001,7 @@ static void emit_expr(struct node_t* n) {
   }
   
   printf("%s a0, t1, a0\n",instr);
+  emit_trunc(n->ty);
   return;
 
 }
@@ -1480,7 +2010,7 @@ static void emit_stmt_list(struct node_t* s);
 static void emit_stmt(struct node_t* s) {
   if (s->type  == NODE_PRINT) {
     emit_expr(s->left);
-    printf("li a7, 1\n");
+    printf("li a7, %d\n", is_unsigned(s->left->ty) ? 36 : 1);
     printf("ecall\n");
     printf("li a0, 10\n");
     printf("li a7, 11\n"); // prints new line
@@ -1493,15 +2023,15 @@ static void emit_stmt(struct node_t* s) {
       emit_push();
       emit_expr(s->right);
       emit_pop();
-      printf("sw a0, 0(t1)\n");
+      printf("%s a0, 0(t1)\n",store_ins(s->left->ty));
       return;
     }
     emit_expr(s->right);                         
     if (s->left->type == NODE_GVAR) {
       printf("la t0, %.*s\n", s->left->glen, s->left->gname);
-      printf("sw a0, 0(t0)\n");
+      printf("%s a0, 0(t0)\n",store_ins(s->left->ty));
     } else {
-      printf("sw a0, %d(s0)\n", s->left->offset);
+      printf("%s a0, %d(s0)\n", store_ins(s->left->ty),s->left->offset);
     }
   }
 
@@ -1616,6 +2146,8 @@ int main(int argc, char** argv) {
   p.lx.curr_pos = 0;
   p.nvars = 0;
   p.nglobals = 0;
+  p.nfuncs = 0;
+  p.cur_ret = ty_int;
   advance(&p);  // to load the first token
 
   struct node_t* tree = parse_program(&p); //ast

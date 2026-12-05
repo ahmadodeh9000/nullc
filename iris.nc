@@ -1,14 +1,8 @@
-int fib(int x) {
-    if (x < 2) return 1;
-    return fib(x - 2) + fib(x - 1);
-}
+#  comment 1
+// comment 2
 
 int main() {
-    int counter = 0;
+    u8 c := 'a';
 
-    while (counter != 10) {
-        print(fib(counter));
-        counter := counter + 1;
-    }
-
+    print(c);
 }

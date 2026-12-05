@@ -185,7 +185,8 @@ check "-1 < 0" 1
 check "1 + 2 < 4" 1
 check "1 + 2 == 3" 1
 check "1 < 2 == 1" 1
-check "(1 < 2) + (3 < 4)" 2
+check "(i32)(1 < 2) + (i32)(3 < 4)" 2
+check_err "(1 < 2) + (3 < 4)"
 check "1 < 2 + 3" 1
 check "3 == 1 + 2" 1
 check_prog "int x := 5; print(x >= 5); print(x != 5);" "1
@@ -203,7 +204,7 @@ check_prog "int x := 1; { x := x + 1; print(x); } print(x);" "2
 2"
 check_prog "{ int y := 5; print(y); }" 5
 check_err_msg "{ print(1);" "expected '}'"
-check_err_msg "print(1); }" "expected 'int'"
+check_err_msg "print(1); }" "expected a type"
 
 section "if / else"
 check_prog "if (1) print(1);" 1
@@ -236,7 +237,7 @@ section "logical"
 check "!0" 1
 check "!5" 0
 check "!!7" 1
-check "!1 + 1" 1
+check "(i32)!1 + 1" 1
 check "!(1 + 1)" 0
 check "1 && 1" 1
 check "1 && 0" 0
@@ -259,7 +260,7 @@ check_raw "int main() { int a := 1; int b := 2; int c := 3; int d := 4; int e :=
 check_raw "int helper() { print(1); } int main() { print(2); }" 2
 check_raw "int main() { print(2); } int helper() { print(1); }" 2
 check_raw "int f() { int a := 9; } int main() { int a := 5; print(a); }" 5
-check_err_raw "print(1);" "expected 'int'"
+check_err_raw "print(1);" "expected a type"
 check_err_raw "int main() print(1);" "expected '{'"
 check_err_raw "int () { }" "expected function name"
 check_err_raw "int main { }" "expected '('"
@@ -287,7 +288,7 @@ check_raw "int p(int a) { print(a); } int main() { p(4); p(9); }" "4
 9"
 check_err_raw "int f(int a, int a) { } int main() { }" "redeclared"
 check_err_raw "int f(int a b) { } int main() { }" "expected ')'"
-check_err_raw "int f(a) { } int main() { }" "expected 'int'"
+check_err_raw "int f(a) { } int main() { }" "expected a type"
 
 section "milestone: fib"
 check_raw "int fib(int n) { if (n < 2) return n; return fib(n - 1) + fib(n - 2); } int main() { int i := 0; while (i < 10) { print(fib(i)); i := i + 1; } }" "0
@@ -369,6 +370,68 @@ check_err_msg "int x := 0; int* p := &x; print(1 - p);" "subtract a pointer"
 check_err_msg "int* p := 5;" "type mismatch"
 check_err_msg "int x := 0; int y := &x;" "type mismatch"
 check_err_msg "int x := 0; int* p := &x; p := 3;" "type mismatch"
+
+section "types"
+check_prog "u8 a := 255; print(a);" 255
+check_prog "i8 b := -128; print(b);" -128
+check_prog "u8 c := 255; c := c + 1; print(c);" 0
+check_prog "i8 d := 127; d := d + 1; print(d);" -128
+check_prog "u16 e := 65535; e := e + 2; print(e);" 1
+check_prog "i32 w := 258; u8* p := (u8*)&w; print(*p); print(*(p + 1));" "2
+1"
+check_prog "u8* p := 0; print(p + 1); i32* q := 0; print(q + 1);" "1
+4"
+check_prog "u32 big := 4294967295; print(big);" 4294967295
+check_prog "u32 big := 4294967295; print(big > 1);" 1
+check_prog "u32 big := 4294967295; print(big / 2);" 2147483647
+check_prog "u32 big := 4294967295; print(big % 10);" 5
+check_prog "u32 big := 4294967295; print(big >> 28);" 15
+check_prog "u32 big := 4294967295; print((big + 1) > 5);" 0
+check_prog "i32 n := -8; print(n >> 1); print(n / 2);" "-4
+-4"
+check_prog "i32 x := 300; print((u8)x);" 44
+check_prog "i32 x := 200; print((i8)x);" -56
+check_prog "i32 x := 70000; print((u16)x);" 4464
+check_prog "i32 x := -1; print((u32)x);" 4294967295
+check_prog "i32 x := 5; print((bool)x);" 1
+check_prog "u8 a := 200; i32 b := (i32)a + 100; print(b);" 300
+check_prog "bool t := 3 > 2; print(t);" 1
+check_prog "u32* fb := (u32*)268500992; *fb := 7; print(*fb);" 7
+check_raw "u8 f() { return 200; } int main() { print(f()); }" 200
+check_raw "u8 g := 250; int main() { g := g + 10; print(g); }" 4
+check_raw "i8 neg(i8 x) { return -x; } int main() { print(neg(-5)); }" 5
+check_err_msg "u8 a := 300;" "does not fit"
+check_err_msg "u8 a := -1;" "does not fit"
+check_err_msg "bool b := 2;" "does not fit"
+check_err_msg "i8 a := 1; i32 b := a;" "type mismatch"
+check_err_msg "u8 a := 1; i32 b := 2; print(a + b);" "type mismatch"
+check_err_msg "u32 a := 1; i32 b := 2; print(a < b);" "type mismatch"
+check_err_msg "u8 a := 1; print(a + 300);" "does not fit"
+check_err_msg "i32 w := 1; u8* p := &w;" "type mismatch"
+check_err_raw "u8 f() { return 6767; } int main() { }" "does not fit"
+check_err_raw "int f(int a) { return a; } int main() { print(f(1, 2)); }" "expects 1 arguments"
+check_err_raw "int f(u8 a) { return 1; } int main() { i32 x := 1; print(f(x)); }" "type mismatch"
+check_err_raw "u8 g := 256; int main() { }" "does not fit"
+
+section "compound assignment"
+check_prog "i32 x := 10; x += 5; print(x); x -= 3; print(x); x *= 2; print(x); x /= 5; print(x); x %= 3; print(x);" "15
+12
+24
+4
+1"
+check_prog "i32 x := 1; x |= 6; print(x); x &= 3; print(x); x ^= 1; print(x);" "7
+3
+2"
+check_prog "i32 x := 2; x++; print(x); x--; x--; print(x);" "3
+1"
+check_prog "u8 c := 255; c++; print(c);" 0
+check_prog "i32 x := 2; i32* p := &x; *p += 40; print(x); *p++; print(x);" "42
+43"
+check_prog "i32 a := 1; i32 b := 2; i32* p := &a; p--; print(*p);" 2
+check_raw "i32 g := 5; int main() { g += 2; g++; print(g); }" 8
+check_err_msg "i32 x := 1; i32 y := x++;" "expected ';'"
+check_err_msg "u8 c := 1; c += 300;" "does not fit"
+check_err_msg "u8 c := 1; i32 d := 2; c += d;" "type mismatch"
 
 section "assignment syntax"
 check_err_prog "int x = 5;"
