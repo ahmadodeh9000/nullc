@@ -1,8 +1,7 @@
-#  comment 1
-// comment 2
+import "std.nc";
+
 
 int main() {
-    u8 c := 'a';
+    println("Hello World");
 
-    print(c);
 }

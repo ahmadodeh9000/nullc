@@ -1,0 +1,22 @@
+# built compiler
+nullc
+nullc.exe
+
+# compiler output
+*.ll
+*.s
+*.o
+*.obj
+*.exe
+a.out
+
+# scratch test programs
+t
+t.nc
+iris
+iris.nc
+
+# editor / OS junk
+.DS_Store
+.vscode/
+*.swp

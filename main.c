@@ -4,6 +4,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
+#ifdef _WIN32
+// just the one Windows function we need, instead of all of windows.h (whose macros clash with ordinary names)
+__declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void* module, char* buf, unsigned long size);
+#define strdup _strdup
+#include <process.h>
+#else
+#include <unistd.h>
+#include <sys/wait.h>
+#endif
 
 //==============================================================================================================//
 //=============================================== TOKENS & LEXER ===============================================//
@@ -73,20 +83,198 @@ enum token_type_t{
   TOK_BRSHIFT, // sra (we need the sign)
 
   TOK_PRINT,
+
+  TOK_STRING,
+  TOK_LBRACKET,
+  TOK_RBRACKET,
+  TOK_DOT,
+  TOK_ARROW,
+  TOK_ELLIPSIS,
+
+  TOK_I64, TOK_U64,
+  TOK_F32, TOK_F64,
+  TOK_FLOAT,
+  TOK_VOID,
+  TOK_FOR,
+  TOK_BREAK,
+  TOK_CONTINUE,
+  TOK_STRUCT,
+  TOK_ENUM,
+  TOK_SIZEOF,
+  TOK_EXTERN,
+  TOK_IMPORT,
 };
 
 struct token_t {
   enum token_type_t type;
   long long num_val; 
+  double fval;
+  int big;   // a literal above 2^63-1: its bits are in num_val, and it only fits u64
 
   const char* name;
   int len;
+  int line;
+  int pos;   // where the token starts in the source
+  int end;   // and where it ends
 };
 
 struct lexer_t {
   const char* src;
   int curr_pos;
+  int line;
 };
+
+//==== errors =========================================================================
+// every error points at a span of the source: file:line:col, the line itself, and ^^^ under the span.
+
+static int err_line = 1;            // kept for imports; the real position is err_pos
+static const char* err_file = "?";
+static const char* err_src = "";    // source text of the file being compiled
+static int err_pos = 0;             // byte offset where the current token starts
+static int err_end = 0;             // and where it ends
+
+#if defined(__GNUC__) || defined(__clang__)
+#define NORETURN __attribute__((noreturn))
+#else
+#define NORETURN
+#endif
+
+static int use_color(void) {
+#ifdef _WIN32
+  return 0;   // classic Windows consoles don't understand color codes
+#else
+  return isatty(2);
+#endif
+}
+
+NORETURN static void vreport(int pos, int end, const char* help, const char* fmt, va_list ap) {
+  if (strncmp(fmt, "parse error: ", 13) == 0) fmt += 13;
+  else if (strncmp(fmt, "lex error: ", 11) == 0) fmt += 11;
+
+  int c = use_color();
+  const char* red   = c ? "\033[1;31m" : "";
+  const char* bold  = c ? "\033[1m" : "";
+  const char* blue  = c ? "\033[1;34m" : "";
+  const char* green = c ? "\033[1;32m" : "";
+  const char* off   = c ? "\033[0m" : "";
+
+  int srclen = (int)strlen(err_src);
+  if (pos > srclen) pos = srclen;
+  if (pos < 0) pos = 0;
+
+  int line = 1, ls = 0;
+  for (int i = 0; i < pos; i++) {
+    if (err_src[i] == '\n') { line++; ls = i + 1; }
+  }
+  int le = ls;
+  while (err_src[le] && err_src[le] != '\n') le++;
+  while (le > ls && err_src[le - 1] == '\r') le--;   // Windows line endings
+  int col = pos - ls + 1;
+
+  fprintf(stderr, "%s%s:%d:%d:%s %serror:%s %s", bold, err_file, line, col, off, red, off, bold);
+  vfprintf(stderr, fmt, ap);
+  fprintf(stderr, "%s", off);
+  size_t fl = strlen(fmt);
+  if (fl == 0 || fmt[fl - 1] != '\n') fprintf(stderr, "\n");
+
+  if (srclen > 0) {
+    char num[16];
+    int w = snprintf(num, sizeof num, "%d", line);
+    fprintf(stderr, "%s%*s |%s\n", blue, w, "", off);
+    fprintf(stderr, "%s%d |%s %.*s\n", blue, line, off, le - ls, err_src + ls);
+    fprintf(stderr, "%s%*s |%s ", blue, w, "", off);
+    for (int i = ls; i < pos; i++) fputc(err_src[i] == '\t' ? '\t' : ' ', stderr);
+    int stop = end < le ? end : le;
+    int n = stop - pos;
+    if (n < 1) n = 1;
+    fprintf(stderr, "%s", red);
+    for (int i = 0; i < n; i++) fputc('^', stderr);
+    fprintf(stderr, "%s\n", off);
+    if (help) fprintf(stderr, "%s%*s = help:%s %s\n", green, w, "", off, help);
+  } else if (help) {
+    fprintf(stderr, "  help: %s\n", help);
+  }
+  exit(1);
+}
+
+// error at the current token
+NORETURN static void report(const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vreport(err_pos, err_end, NULL, fmt, ap);
+  va_end(ap);
+}
+
+// error at a span, with an optional help line
+NORETURN static void report_at(int pos, int end, const char* help, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vreport(pos, end, help, fmt, ap);
+  va_end(ap);
+}
+
+// error at the current token, with a help line
+NORETURN static void report_help(const char* help, const char* fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  vreport(err_pos, err_end, help, fmt, ap);
+  va_end(ap);
+}
+
+// how many single-letter edits (insert, delete, change, swap two neighbours) turn a into b
+static int edit_distance(const char* a, int al, const char* b, int bl) {
+  int pp[64], prev[64], cur[64];
+  if (al > 62 || bl > 62) return 99;
+  for (int j = 0; j <= bl; j++) prev[j] = j;
+  for (int i = 1; i <= al; i++) {
+    cur[0] = i;
+    for (int j = 1; j <= bl; j++) {
+      int cost = a[i - 1] == b[j - 1] ? 0 : 1;
+      int best = prev[j] + 1;
+      if (cur[j - 1] + 1 < best) best = cur[j - 1] + 1;
+      if (prev[j - 1] + cost < best) best = prev[j - 1] + cost;
+      if (i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] && pp[j - 2] + 1 < best) best = pp[j - 2] + 1;
+      cur[j] = best;
+    }
+    for (int j = 0; j <= bl; j++) { pp[j] = prev[j]; prev[j] = cur[j]; }
+  }
+  return prev[bl];
+}
+
+// "did you mean" search: feed candidates one by one, keep the closest
+struct suggest_t {
+  const char* want;
+  int wlen;
+  const char* best;
+  int blen;
+  int dist;
+};
+
+static void suggest_start(struct suggest_t* s, const char* want, int wlen) {
+  s->want = want;
+  s->wlen = wlen;
+  s->best = NULL;
+  s->blen = 0;
+  s->dist = 99;
+}
+
+static void suggest_try(struct suggest_t* s, const char* name, int len) {
+  if (len == 0) return;
+  int d = edit_distance(s->want, s->wlen, name, len);
+  int limit = s->wlen <= 3 ? 1 : s->wlen <= 6 ? 2 : 3;
+  if (d > 0 && d <= limit && d < s->dist) {
+    s->best = name;
+    s->blen = len;
+    s->dist = d;
+  }
+}
+
+static char* suggest_text(struct suggest_t* s) {
+  if (!s->best) return NULL;
+  char* b = malloc(s->blen + 32);
+  snprintf(b, s->blen + 32, "did you mean '%.*s'?", s->blen, s->best);
+  return b;
+}
 
 
 struct keyword_t {
@@ -117,6 +305,19 @@ static const struct keyword_t keywords[] = {
   {"else",TOK_ELSE},
   {"while",TOK_WHL},
   {"return",TOK_RET},
+  {"i64",TOK_I64},
+  {"u64",TOK_U64},
+  {"f32",TOK_F32},
+  {"f64",TOK_F64},
+  {"void",TOK_VOID},
+  {"for",TOK_FOR},
+  {"break",TOK_BREAK},
+  {"continue",TOK_CONTINUE},
+  {"struct",TOK_STRUCT},
+  {"enum",TOK_ENUM},
+  {"sizeof",TOK_SIZEOF},
+  {"extern",TOK_EXTERN},
+  {"import",TOK_IMPORT},
 };
 
 
@@ -160,6 +361,8 @@ static struct token_t lex_word(struct lexer_t* lx) {
   struct token_t tok = {0};
 
   int start = lx->curr_pos;
+  tok.pos = start;
+  tok.line = lx->line;
 
   while (my_isalnum(lx->src[lx->curr_pos])) lx->curr_pos++;
 
@@ -179,9 +382,26 @@ static struct token_t lex_word(struct lexer_t* lx) {
 }
 
 
+static int lex_escape(struct lexer_t* lx) {
+  char e = lx->src[lx->curr_pos];
+  if (e == 'n')  return 10;
+  if (e == 't')  return 9;
+  if (e == 'r')  return 13;
+  if (e == '0')  return 0;
+  if (e == '\\') return 92;
+  if (e == '\'') return 39;
+  if (e == '"')  return 34;
+  report("lex error: unknown escape '\\%c'\n", e);
+}
+
 static struct token_t next_token(struct lexer_t* lx) {
     struct token_t tok = {0}; 
     char c = lx->src[lx->curr_pos];
+    err_line = lx->line;
+    tok.line = lx->line;
+    tok.pos = lx->curr_pos;
+    err_pos = lx->curr_pos;
+    err_end = lx->curr_pos + 1;
     
     if (c == '\0') {
       tok.type = TOK_EOF;
@@ -208,6 +428,12 @@ static struct token_t next_token(struct lexer_t* lx) {
     }
 
     if (c == '-' ) {
+
+      if (lx->src[lx->curr_pos + 1] == '>') {
+        lx->curr_pos += 2;
+        tok.type = TOK_ARROW;
+        return tok;
+      }
 
       if (lx->src[lx->curr_pos + 1] == '-') {
         lx->curr_pos += 2;
@@ -272,6 +498,51 @@ static struct token_t next_token(struct lexer_t* lx) {
       return tok;
     }
 
+    if (c == '[') {
+      tok.type = TOK_LBRACKET;
+      lx->curr_pos++;
+      return tok;
+    }
+
+    if (c == ']') {
+      tok.type = TOK_RBRACKET;
+      lx->curr_pos++;
+      return tok;
+    }
+
+    if (c == '.') {
+      if (lx->src[lx->curr_pos + 1] == '.' && lx->src[lx->curr_pos + 2] == '.') {
+        lx->curr_pos += 3;
+        tok.type = TOK_ELLIPSIS;
+        return tok;
+      }
+      tok.type = TOK_DOT;
+      lx->curr_pos++;
+      return tok;
+    }
+
+    if (c == '"') {
+      lx->curr_pos++;
+      int cap = 16, n = 0;
+      char* buf = malloc(cap);
+      for (;;) {
+        char ch = lx->src[lx->curr_pos];
+        if (ch == '\0' || ch == '\n') { report("lex error: unterminated string\n"); }
+        if (ch == '"') { lx->curr_pos++; break; }
+        int v;
+        if (ch == '\\') { lx->curr_pos++; v = lex_escape(lx); }
+        else v = (unsigned char)ch;
+        lx->curr_pos++;
+        if (n + 1 >= cap) { cap *= 2; buf = realloc(buf, cap); }
+        buf[n++] = (char)v;
+      }
+      buf[n] = '\0';
+      tok.type = TOK_STRING;
+      tok.name = buf;
+      tok.len = n;
+      return tok;
+    }
+
     if (c == '(') {
       tok.type = TOK_LPAREN;
       lx->curr_pos++;
@@ -315,8 +586,7 @@ static struct token_t next_token(struct lexer_t* lx) {
         return tok;
       }
       else {
-        fprintf(stderr, "expected '==' or ':=' \n");
-        exit(1);
+        report_help("nullC assigns with ':=' and compares with '=='", "unexpected '=': use ':=' to assign or '==' to compare");
       }
     }
 
@@ -328,8 +598,7 @@ static struct token_t next_token(struct lexer_t* lx) {
       }
 
       else {
-        fprintf(stderr, "expected ':='\n");
-        exit(1);
+        report("expected ':='\n");
       }
     }
 
@@ -353,23 +622,17 @@ static struct token_t next_token(struct lexer_t* lx) {
       char ch = lx->src[lx->curr_pos];
       long long v;
       
-      if (ch == '\0' || ch == '\n') {fprintf(stderr, "lex error : unterminated char literal\n");exit(1);}
+      if (ch == '\0' || ch == '\n') {report("lex error : unterminated char literal\n");}
 
       if (ch == '\\') {                       
         lx->curr_pos++;
-        char e = lx->src[lx->curr_pos];
-        if      (e == 'n')  v = 10;
-        else if (e == 't')  v = 9;
-        else if (e == '0')  v = 0;
-        else if (e == '\\') v = 92;
-        else if (e == '\'') v = 39;
-        else { fprintf(stderr, "lex error: unknown escape '\\%c'\n", e); exit(1); }
+        v = lex_escape(lx);
       } else {
         v = (unsigned char)ch;
       }
 
       lx->curr_pos ++;
-      if (lx->src[lx->curr_pos] != '\'') { fprintf(stderr, "lex error: expected closing '\n"); exit(1); }
+      if (lx->src[lx->curr_pos] != '\'') { report("lex error: expected closing '\n"); }
       lx->curr_pos++;
 
       tok.type = TOK_NUMBER;
@@ -493,7 +756,7 @@ static struct token_t next_token(struct lexer_t* lx) {
     if (isnumber_(c)) {
       // for da hex numbers
       if (c == '0' && (lx->src[lx->curr_pos + 1] == 'x' || lx->src[lx->curr_pos + 1] == 'X')) {
-        long long res = 0;
+        unsigned long long res = 0;
         int digits = 0;
         lx->curr_pos += 2;
         for (;;) {
@@ -516,6 +779,7 @@ static struct token_t next_token(struct lexer_t* lx) {
             break;
           }
 
+          if (res > (0xFFFFFFFFFFFFFFFFULL - val) / 16) { report("lex error: number too large (more than 64 bits)\n"); }
           res = (res * 16) + val;
           lx->curr_pos++;
           digits++;
@@ -523,13 +787,12 @@ static struct token_t next_token(struct lexer_t* lx) {
         }
         
         if (!digits) {
-          fprintf(stderr, "lexer err");
-          exit(1);
+          report("lex error: expected hex digits after 0x\n");
         }
 
-        if (res > 0xFFFFFFFFLL) { fprintf(stderr, "lex error: number too large\n"); exit(1); } 
 
-        tok.num_val = res;
+        tok.num_val = (long long)res;
+        tok.big = res > 0x7FFFFFFFFFFFFFFFULL;
         tok.type = TOK_NUMBER;
         return tok;
         
@@ -538,7 +801,7 @@ static struct token_t next_token(struct lexer_t* lx) {
       // for binary numbers (unsigned or signed give the same value so revised it later)
 
       if (c == '0' && (lx->src[lx->curr_pos + 1] == 'b' || lx->src[lx->curr_pos + 1] == 'B')) {
-        long long res = 0;
+        unsigned long long res = 0;
         int digits = 0;
         lx->curr_pos += 2;
 
@@ -547,6 +810,7 @@ static struct token_t next_token(struct lexer_t* lx) {
           char cc = lx->src[lx->curr_pos];
 
           if (cc == '0' || cc == '1') {
+            if (res > (0xFFFFFFFFFFFFFFFFULL >> 1)) { report("lex error: number too large (more than 64 bits)\n"); }
             res = (res << 1) | (cc - '0');
             digits++;
             lx->curr_pos ++;
@@ -559,11 +823,11 @@ static struct token_t next_token(struct lexer_t* lx) {
 
         }
 
-        if (!digits) {fprintf(stderr, "lex error: could not read binary number\n");exit(1);}
-        if (res > 0xFFFFFFFFLL) {fprintf(stderr, "lex error: number too large\n");exit(1);}
+        if (!digits) {report("lex error: could not read binary number\n");}
         
 
-        tok.num_val = res;
+        tok.num_val = (long long)res;
+        tok.big = res > 0x7FFFFFFFFFFFFFFFULL;
         tok.type = TOK_NUMBER;
 
         return tok;
@@ -571,18 +835,44 @@ static struct token_t next_token(struct lexer_t* lx) {
 
       }
 
-      long long val = 0; 
+      int start = lx->curr_pos;
+      int p = start;
+      while (isnumber_(lx->src[p])) p++;
+      int is_float = 0;
+      if (lx->src[p] == '.' && isnumber_(lx->src[p + 1])) {
+        is_float = 1;
+        p++;
+        while (isnumber_(lx->src[p])) p++;
+      }
+      if (lx->src[p] == 'e' || lx->src[p] == 'E') {
+        int q = p + 1;
+        if (lx->src[q] == '+' || lx->src[q] == '-') q++;
+        if (isnumber_(lx->src[q])) {
+          is_float = 1;
+          p = q;
+          while (isnumber_(lx->src[p])) p++;
+        }
+      }
+      if (is_float) {
+        tok.type = TOK_FLOAT;
+        tok.fval = strtod(lx->src + start, NULL);
+        lx->curr_pos = p;
+        return tok;
+      }
+
+      unsigned long long val = 0; 
       while (isnumber_(lx->src[lx->curr_pos])) {
 
         int c1 = lx->src[lx->curr_pos] - '0';
+        if (val > (0xFFFFFFFFFFFFFFFFULL - c1) / 10) { report("lex error: number too large (more than 64 bits)\n"); }
         val    = val * 10 + c1;
-        if (val > 0xFFFFFFFFLL) { fprintf(stderr, "lex error: number too large\n"); exit(1); } 
 
         lx->curr_pos++;
       }
    
       tok.type = TOK_NUMBER;
-      tok.num_val = val;
+      tok.num_val = (long long)val;
+      tok.big = val > 0x7FFFFFFFFFFFFFFFULL;
       return tok;
     }
 
@@ -591,6 +881,7 @@ static struct token_t next_token(struct lexer_t* lx) {
     }
 
     if (isspace_(c)) {
+      if (c == '\n') lx->line++;
       lx->curr_pos++;
       return next_token(lx);
     }
@@ -602,73 +893,132 @@ static struct token_t next_token(struct lexer_t* lx) {
       return next_token(lx);
     }
     
-    fprintf(stderr, "lex error: unexpected '%c'\n", c);
-    exit(1);
+    report("lex error: unexpected '%c'\n", c);
 
 }
 
+// a token plus where it ends
+static struct token_t lex_token(struct lexer_t* lx) {
+  struct token_t t = next_token(lx);
+  t.end = lx->curr_pos;
+  if (t.end <= t.pos) t.end = t.pos + 1;
+  err_pos = t.pos;
+  err_end = t.end;
+  return t;
+}
 
 //==============================================================================================================//
 //===============================================     PARSER     ===============================================//
 //==============================================================================================================//
 
-//==== types============================================================================== 
+//==== types==============================================================================
 enum type_kind_t {
-  TY_INT, 
+  TY_INT,
   TY_PTR,
+  TY_VOID,
+  TY_ARRAY,
+  TY_STRUCT,
+  TY_FLOAT,
+};
+
+struct field_t {
+  const char* name;
+  int len;
+  struct type_t* ty;
+  int offset;
 };
 
 struct type_t {
   enum type_kind_t kind;
   int size;
   int is_signed;
-  struct type_t* base;
+  struct type_t* base;   // pointer target or array element
+  int align;
+  int arr_len;           // arrays
+  const char* name;      // structs
+  int name_len;
+  struct field_t* fields;
+  int nfields;
+  int complete;
 };
 
 
-static struct type_t ty_i8_  = { TY_INT, 1, 1, NULL };
-static struct type_t* ty_i8  = &ty_i8_;
-static struct type_t ty_i16_  = { TY_INT, 2, 1, NULL };
+static struct type_t ty_i8_   = { .kind = TY_INT, .size = 1, .is_signed = 1, .align = 1, .complete = 1 };
+static struct type_t ty_i16_  = { .kind = TY_INT, .size = 2, .is_signed = 1, .align = 2, .complete = 1 };
+static struct type_t ty_i32_  = { .kind = TY_INT, .size = 4, .is_signed = 1, .align = 4, .complete = 1 };
+static struct type_t ty_i64_  = { .kind = TY_INT, .size = 8, .is_signed = 1, .align = 8, .complete = 1 };
+static struct type_t ty_u8_   = { .kind = TY_INT, .size = 1, .is_signed = 0, .align = 1, .complete = 1 };
+static struct type_t ty_u16_  = { .kind = TY_INT, .size = 2, .is_signed = 0, .align = 2, .complete = 1 };
+static struct type_t ty_u32_  = { .kind = TY_INT, .size = 4, .is_signed = 0, .align = 4, .complete = 1 };
+static struct type_t ty_u64_  = { .kind = TY_INT, .size = 8, .is_signed = 0, .align = 8, .complete = 1 };
+static struct type_t ty_bool_ = { .kind = TY_INT, .size = 1, .is_signed = 0, .align = 1, .complete = 1 }; // same as u8
+static struct type_t ty_void_ = { .kind = TY_VOID, .size = 0, .align = 1, .complete = 1 };
+static struct type_t ty_f32_  = { .kind = TY_FLOAT, .size = 4, .is_signed = 1, .align = 4, .complete = 1 };
+static struct type_t ty_f64_  = { .kind = TY_FLOAT, .size = 8, .is_signed = 1, .align = 8, .complete = 1 };
+
+static struct type_t* ty_i8   = &ty_i8_;
 static struct type_t* ty_i16  = &ty_i16_;
-static struct type_t ty_i32_  = { TY_INT, 4, 1, NULL };
 static struct type_t* ty_i32  = &ty_i32_;
-
-static struct type_t ty_u8_  = { TY_INT, 1, 0, NULL };
-static struct type_t* ty_u8  = &ty_u8_;
-static struct type_t ty_u16_  = { TY_INT, 2, 0, NULL };
+static struct type_t* ty_i64  = &ty_i64_;
+static struct type_t* ty_u8   = &ty_u8_;
 static struct type_t* ty_u16  = &ty_u16_;
-static struct type_t ty_u32_  = { TY_INT, 4, 0, NULL };
 static struct type_t* ty_u32  = &ty_u32_;
-
-static struct type_t ty_bool_ = {TY_INT,1,0,NULL}; // same as u8
-static struct type_t* ty_bool  = &ty_bool_;
-
-static struct type_t* ty_int = &ty_i32_;
+static struct type_t* ty_u64  = &ty_u64_;
+static struct type_t* ty_bool = &ty_bool_;
+static struct type_t* ty_void = &ty_void_;
+static struct type_t* ty_int  = &ty_i32_;
+static struct type_t* ty_f32  = &ty_f32_;
+static struct type_t* ty_f64  = &ty_f64_;
 
 static struct type_t* ptr_to (struct type_t* base) {
   struct type_t* t = calloc(1, sizeof(struct type_t));
 
   t->kind = TY_PTR;
   t->base = base;
-  t->size = 4;
-  t->is_signed = 0; 
+  t->size = 8;
+  t->align = 8;
+  t->complete = 1;
 
   return t;
 }
 
+static struct type_t* array_of(struct type_t* base, int n) {
+  struct type_t* t = calloc(1, sizeof(struct type_t));
+
+  t->kind = TY_ARRAY;
+  t->base = base;
+  t->arr_len = n;
+  t->size = base->size * n;
+  t->align = base->align;
+  t->complete = 1;
+
+  return t;
+}
+
+static int align_up(int n, int a) {
+  return (n + a - 1) / a * a;
+}
 
 static int is_type_tok(int t) {
-  return t == TOK_INT || t == TOK_I8 || t == TOK_I16 || t == TOK_I32 ||
-  t == TOK_U8 || t == TOK_U16 || t == TOK_U32 || t == TOK_BOOL || t == TOK_CHAR; 
+  return t == TOK_INT || t == TOK_I8 || t == TOK_I16 || t == TOK_I32 || t == TOK_I64 ||
+  t == TOK_U8 || t == TOK_U16 || t == TOK_U32 || t == TOK_U64 || t == TOK_BOOL || t == TOK_CHAR || t == TOK_VOID ||
+  t == TOK_F32 || t == TOK_F64;
 }
 
 //==== vars ===========================================================================
 struct var_t {
   const char* name; // var name
   int len;
-  int offset; // -4, -8, bluh, bluh for local
-  int init; // for global
+  int offset;       // unique id of a local (names its alloca)
+  long long init;   // for global
+  double finit;     // for a float global
+  const char* init_str; // for global u8* := "..."
+  int init_strlen;
   struct type_t* ty;
+  int depth;        // block depth it was declared at
+  int dead;         // its block has ended
+  int is_extern;    // a global that lives in C (e.g. stdout)
+  const char* sym;  // its real symbol name, when it differs (macOS: stdout is __stdoutp)
 };
 
 
@@ -678,27 +1028,70 @@ struct func_t {
   struct type_t* ret;
   int nparams;
   struct type_t* params[8];
+  int variadic;
+  int is_extern;
+  int defined;
+  int used;
+  int pos, end;     // where it was first declared
+  const char* src;  // in which file
+  const char* file;
 };
+
+struct named_type_t {
+  const char* name;
+  int len;
+  struct type_t* ty;
+};
+
+struct const_t {
+  const char* name;
+  int len;
+  long long val;
+  int is_float;     // from a C #define like M_PI
+  double fval;
+};
+
+#define MAX_VARS 2048
+#define MAX_GLOBALS 8192
+#define MAX_FUNCS 8192
+#define MAX_TYPES 2048
+#define MAX_CONSTS 16384
+#define MAX_IMPORTS 512
 
 //====== parser main ===================================================================
 struct parser_t {
   struct lexer_t lx;
   struct token_t curr;
 
-  struct var_t vars[64];
+  struct var_t vars[MAX_VARS];
   int nvars;
-  struct var_t globals[64];
+  int depth;
+  int loop_depth;
+  struct var_t globals[MAX_GLOBALS];
   int nglobals;
-  struct func_t funcs[64];  
-  int nfuncs;               
-  struct type_t* cur_ret;  
+  struct func_t funcs[MAX_FUNCS];
+  int nfuncs;
+  struct type_t* cur_ret;
+  struct named_type_t types[MAX_TYPES];
+  int ntypes;
+  struct const_t consts[MAX_CONSTS];
+  int nconsts;
+  const char* imports[MAX_IMPORTS];
+  int nimports;
+  const char* cur_path;
+
+  struct node_t* prog_head;
+  struct node_t* prog_tail;
+  int prev_end;     // where the previous token ended (for "expected ';'")
 };
 
+static int name_eq(const char* a, int alen, const char* b, int blen) {
+  return alen == blen && strncmp(a, b, alen) == 0;
+}
+
 struct var_t* find_var(struct parser_t* p, const char* name, int len) {
-  for ( int i = 0; i < p->nvars; i++) {
-    if (
-      (p->vars[i].len == len) && (strncmp(p->vars[i].name, name, len) == 0)
-    ) {
+  for ( int i = p->nvars - 1; i >= 0; i--) {
+    if (!p->vars[i].dead && name_eq(p->vars[i].name, p->vars[i].len, name, len)) {
       return &p->vars[i];
     }
   }
@@ -708,9 +1101,7 @@ struct var_t* find_var(struct parser_t* p, const char* name, int len) {
 
 struct var_t* find_global(struct parser_t* p, const char* name, int len) {
   for ( int i = 0; i < p->nglobals; i++) {
-    if (
-      (p->globals[i].len == len) && (strncmp(p->globals[i].name, name, len) == 0)
-    ) {
+    if (name_eq(p->globals[i].name, p->globals[i].len, name, len)) {
       return &p->globals[i];
     }
   }
@@ -718,46 +1109,73 @@ struct var_t* find_global(struct parser_t* p, const char* name, int len) {
   return NULL;
 }
 
+static struct func_t* find_func(struct parser_t* p, const char* name, int len) {
+  for (int i = 0; i < p->nfuncs; i++) {
+    if (name_eq(p->funcs[i].name, p->funcs[i].len, name, len)) return &p->funcs[i];
+  }
+  return NULL;
+}
+
+static struct type_t* find_named_type(struct parser_t* p, const char* name, int len) {
+  for (int i = 0; i < p->ntypes; i++) {
+    if (name_eq(p->types[i].name, p->types[i].len, name, len)) return p->types[i].ty;
+  }
+  return NULL;
+}
+
+static struct const_t* find_const(struct parser_t* p, const char* name, int len) {
+  for (int i = 0; i < p->nconsts; i++) {
+    if (name_eq(p->consts[i].name, p->consts[i].len, name, len)) return &p->consts[i];
+  }
+  return NULL;
+}
 
 int declare_var(struct parser_t* p, const char* name, int len, struct type_t* ty) {
-  if (find_var(p,name,len) != NULL) {
-    fprintf(stderr,"redeclared var name '%s', use another name\n",name);
-    exit(1);
+  for (int i = 0; i < p->nvars; i++) {
+    struct var_t* v = &p->vars[i];
+    if (!v->dead && v->depth == p->depth && name_eq(v->name, v->len, name, len)) {
+      report("redeclared var name '%.*s', use another name\n", len, name);
+    }
   }
 
-  if (p->nvars == 64) {
-    fprintf(stderr,"too many variables\n");
-    exit(1);
+  if (p->nvars == MAX_VARS) {
+    report("too many variables\n");
   }
 
   int offset = -4 * (p->nvars + 1) - 8; // fuck my life
-  p->vars[p->nvars].name = name;
-  p->vars[p->nvars].len = len;
-  p->vars[p->nvars].offset = offset;
-  p->vars[p->nvars].ty = ty;
+  struct var_t* v = &p->vars[p->nvars];
+  memset(v, 0, sizeof(*v));
+  v->name = name;
+  v->len = len;
+  v->offset = offset;
+  v->ty = ty;
+  v->depth = p->depth;
 
   p->nvars++;
   return offset;
 }
 
-int declare_global(struct parser_t* p, const char* name, int len, int init, struct type_t* ty) {
-  if (find_global(p,name,len) != NULL) {
-    fprintf(stderr,"redeclared var name '%s', use another name\n",name);
-    exit(1);
+static void scope_exit(struct parser_t* p) {
+  for (int i = 0; i < p->nvars; i++) {
+    if (p->vars[i].depth == p->depth) p->vars[i].dead = 1;
+  }
+}
+
+static struct var_t* declare_global(struct parser_t* p, const char* name, int len, struct type_t* ty) {
+  if (find_global(p,name,len) != NULL || find_func(p, name, len) != NULL) {
+    report("redeclared var name '%.*s', use another name\n", len, name);
   }
 
-  if (p->nglobals == 64) {
-    fprintf(stderr,"too many globals\n");
-    exit(1);
+  if (p->nglobals == MAX_GLOBALS) {
+    report("too many globals\n");
   }
 
-  p->globals[p->nglobals].name = name;
-  p->globals[p->nglobals].len = len;
-  p->globals[p->nglobals].init = init;
-  p->globals[p->nglobals].ty = ty;
-
-  p->nglobals++;
-  return init;
+  struct var_t* g = &p->globals[p->nglobals++];
+  memset(g, 0, sizeof(*g));
+  g->name = name;
+  g->len = len;
+  g->ty = ty;
+  return g;
 }
 
 
@@ -798,21 +1216,33 @@ enum node_type_t {
   NODE_RET,
   NODE_BLOCK,
   NODE_CAST,
+  NODE_STR,
+  NODE_MEMBER,
+  NODE_FOR,
+  NODE_BREAK,
+  NODE_CONTINUE,
+  NODE_FNUM,
 };
 
 struct node_t {
   enum node_type_t type;
   struct node_t* next;
   struct type_t* ty;
+  int pos, end;     // source span, for error messages
+  int big;          // a literal above 2^63-1 (only fits u64)
   union {
     long long num_val;    // when type = node num
+    double fnum;          // when type = node fnum
     int offset; // when type is var
     struct { struct node_t *left, *right; } ;
     struct { struct node_t *cond, *then, *els; }; // left is cond, r is stmt, and els is else
     struct { struct node_t *wcond, *stmts; }; // while
+    struct { struct node_t *finit, *fcond, *fstep, *fbody; }; // for
+    struct { struct node_t* mbase; int moffset; };   // struct member
     struct { const char* gname; int glen; };   // global variable
-    struct { struct node_t* funblock; const char* fname; int flen; int nlocal; int nparam;}; 
-    struct { struct node_t* args; int nargs; const char* cname; int clen;};
+    struct { const char* str; int slen; };     // string literal
+    struct { struct node_t* funblock; const char* fname; int flen; int nlocal; int nparam; struct type_t* fret; struct var_t* lvars; };
+    struct { struct node_t* args; int nargs; const char* cname; int clen; struct func_t* cfunc; };
   };
 };
 
@@ -821,10 +1251,6 @@ static struct node_t* new_arith(struct node_t* l, struct node_t* r, enum node_ty
 static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_t t);
 static struct node_t* new_num(long long val);
 static struct node_t* new_var(int offset,struct type_t* ty);
-static struct node_t* new_if(struct node_t* cond, struct node_t* stmt, struct node_t* els);
-static struct node_t* new_while(struct node_t* cond, struct node_t* stmts);
-static struct node_t* new_function(struct node_t* bl, const char* name, int len, int n1, int nparams);
-static struct node_t* new_call(const char* name , int len, struct node_t* args, int nargs);
 
 static int size_of(struct type_t* t);
 static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* target);
@@ -833,17 +1259,13 @@ static void expect(struct parser_t* p,enum token_type_t t ,const char* msg);
 static void advance(struct parser_t* p);
 
 static struct node_t* parse_and(struct parser_t* p);
-
 static struct node_t* parse_band(struct parser_t* p);
 static struct node_t* parse_bor(struct parser_t* p);
 static struct node_t* parse_bxor(struct parser_t* p);
 static struct node_t* parse_shift(struct parser_t* p);
-
 static struct type_t* parse_type (struct parser_t* p);
-
 static struct node_t* parse_or(struct parser_t* p);
-static struct node_t* parse_top_lvl(struct parser_t* p);
-static struct node_t* parse_func_rest(struct parser_t* p, const char* fname, const int tlen, struct type_t* ret);
+static void parse_top_lvl(struct parser_t* p);
 static struct node_t* parse_factor (struct parser_t* p) ;
 static struct node_t* parse_term(struct parser_t* p);
 static struct node_t* parse_add(struct parser_t* p) ;
@@ -851,11 +1273,68 @@ static struct node_t* parse_relational(struct parser_t* p);
 static struct node_t* parse_equality(struct parser_t* p);
 static struct node_t* parse_expr(struct parser_t* p);
 static struct node_t* parse_stmt(struct parser_t* p);
-static struct node_t* parse_program(struct parser_t* p);
 static struct node_t* parse_stmt_list(struct parser_t* p, enum token_type_t stop);
-static struct node_t* parse_args(struct parser_t* p, int* args);
 static void check_assign(struct type_t* target, struct node_t* value);
-static struct node_t* make_call(struct parser_t* p, const char* name, int len, struct node_t* args, int nargs);
+static struct node_t* make_add(struct node_t* l, struct node_t* r);
+
+static char* found_text(struct parser_t* p);
+
+NORETURN static void fail(const char* msg) {
+  report("%s", msg);
+}
+
+// error at a node's source span
+NORETURN static void fail_at(struct node_t* n, const char* help, const char* msg) {
+  report_at(n->pos, n->end, help, "%s", msg);
+}
+
+// a name was expected; explain when the word there is reserved
+NORETURN static void fail_name(struct parser_t* p, const char* what) {
+  int n = p->curr.end - p->curr.pos;
+  const char* t = err_src + p->curr.pos;
+  if (p->curr.type != TOK_IDENT && n > 0 && my_isalpha(t[0])) {
+    char help[128];
+    snprintf(help, sizeof help, "pick another name, e.g. '%.*s_'", n > 60 ? 60 : n, t);
+    report_help(help, "expected %s, but '%.*s' is a reserved word", what, n, t);
+  }
+  report("expected %s, found %s", what, found_text(p));
+}
+
+static char* type_name(struct type_t* t) {
+  char b[256];
+  if (t == ty_bool) return strdup("bool");
+  switch (t->kind) {
+    case TY_INT:   snprintf(b, sizeof b, "%c%d", t->is_signed ? 'i' : 'u', t->size * 8); break;
+    case TY_FLOAT: snprintf(b, sizeof b, "f%d", t->size * 8); break;
+    case TY_VOID:  snprintf(b, sizeof b, "void"); break;
+    case TY_PTR:   { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s*", bn); free(bn); break; }
+    case TY_ARRAY: { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s[%d]", bn, t->arr_len); free(bn); break; }
+    case TY_STRUCT: snprintf(b, sizeof b, "%.*s", t->name_len, t->name); break;
+  }
+  return strdup(b);
+}
+
+static char* fmt_msg(const char* f, ...);
+
+// the hint for mixing two types: cast to the wider one
+static char* mix_help(struct type_t* a, struct type_t* b) {
+  struct type_t* w = a->size >= b->size ? a : b;
+  if (a->kind == TY_FLOAT && b->kind != TY_FLOAT) w = a;
+  if (b->kind == TY_FLOAT && a->kind != TY_FLOAT) w = b;
+  char* wn = type_name(w);
+  struct type_t* other = w == a ? b : a;
+  char* on = type_name(other);
+  return fmt_msg("cast the '%s' side so both match, e.g. (%s)(...)", on, wn);
+}
+
+static char* fmt_msg(const char* f, ...) {
+  char b[1024];
+  va_list ap;
+  va_start(ap, f);
+  vsnprintf(b, sizeof b, f, ap);
+  va_end(ap);
+  return strdup(b);
+}
 
 static int size_of(struct type_t* t) {
   return t->size;
@@ -864,28 +1343,51 @@ static int size_of(struct type_t* t) {
 static int same_type(struct type_t* t1,struct type_t* t2) {
   if (t1->kind != t2->kind) return 0;
   if (t1->kind == TY_PTR)   return same_type(t1->base,t2->base);
+  if (t1->kind == TY_ARRAY) return t1->arr_len == t2->arr_len && same_type(t1->base, t2->base);
   return t1 == t2;
 }
 
-static struct type_t* parse_type (struct parser_t* p) {
- // expect(p,TOK_INT,"expected 'int'");
- if (!is_type_tok(p->curr.type)) {
-  fprintf(stderr, "parse error: expected a type\n");
-  exit(1);
- }
+static int is_type_start(struct parser_t* p) {
+  if (is_type_tok(p->curr.type)) return 1;
+  return p->curr.type == TOK_IDENT && find_named_type(p, p->curr.name, p->curr.len) != NULL;
+}
 
+static struct type_t* parse_type (struct parser_t* p) {
   struct type_t* t = ty_int;
-  switch(p->curr.type) {
-    case TOK_INT:
-    case TOK_I32: t = ty_i32; break;
-    case TOK_I16: t = ty_i16; break;
-    case TOK_I8: t = ty_i8;   break;
-    case TOK_U32: t = ty_u32; break;
-    case TOK_U16: t = ty_u16; break;
-    case TOK_CHAR: 
-    case TOK_U8: t = ty_u8;   break;
-    case TOK_BOOL: t = ty_bool; break;
-    default: break;
+
+  if (p->curr.type == TOK_IDENT) {
+    t = find_named_type(p, p->curr.name, p->curr.len);
+    if (!t) {
+      struct suggest_t sg;
+      suggest_start(&sg, p->curr.name, p->curr.len);
+      static const char* builtin[] = {"i8","i16","i32","i64","u8","u16","u32","u64","f32","f64","bool","char","void","int"};
+      for (unsigned i = 0; i < sizeof builtin / sizeof builtin[0]; i++) suggest_try(&sg, builtin[i], (int)strlen(builtin[i]));
+      for (int i = 0; i < p->ntypes; i++) suggest_try(&sg, p->types[i].name, p->types[i].len);
+      report_help(suggest_text(&sg), "unknown type '%.*s'", p->curr.len, p->curr.name);
+    }
+  }
+  else {
+    if (!is_type_tok(p->curr.type)) {
+      report("expected a type, found %s", found_text(p));
+    }
+
+    switch(p->curr.type) {
+      case TOK_INT:
+      case TOK_I32: t = ty_i32; break;
+      case TOK_I16: t = ty_i16; break;
+      case TOK_I8: t = ty_i8;   break;
+      case TOK_I64: t = ty_i64; break;
+      case TOK_U32: t = ty_u32; break;
+      case TOK_U16: t = ty_u16; break;
+      case TOK_U64: t = ty_u64; break;
+      case TOK_CHAR:
+      case TOK_U8: t = ty_u8;   break;
+      case TOK_BOOL: t = ty_bool; break;
+      case TOK_VOID: t = ty_void; break;
+      case TOK_F32: t = ty_f32; break;
+      case TOK_F64: t = ty_f64; break;
+      default: break;
+    }
   }
 
   advance(p);
@@ -897,6 +1399,28 @@ static struct type_t* parse_type (struct parser_t* p) {
   }
 
   return t;
+}
+
+// u8 grid[3][4] -> array of 3 arrays of 4 u8
+static struct type_t* parse_array_suffix(struct parser_t* p, struct type_t* t) {
+  int dims[8];
+  int nd = 0;
+  while (p->curr.type == TOK_LBRACKET) {
+    advance(p);
+    if (p->curr.type != TOK_NUMBER || p->curr.num_val <= 0) fail("array size must be a positive number");
+    if (nd == 8) fail("too many array dimensions");
+    dims[nd++] = (int)p->curr.num_val;
+    advance(p);
+    expect(p, TOK_RBRACKET, "expected ']'");
+  }
+  if (nd > 0 && (t->kind == TY_VOID || !t->complete)) fail("array of an incomplete type");
+  for (int i = nd - 1; i >= 0; i--) t = array_of(t, dims[i]);
+  return t;
+}
+
+static void check_object_type(struct type_t* t) {
+  if (t->kind == TY_VOID) fail("a variable cannot be void");
+  if (!t->complete) fail("variable of an incomplete struct type");
 }
 
 static struct node_t* new_gvar(const char* name, int len,struct type_t* ty) {
@@ -915,6 +1439,8 @@ static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_
   n->left = l;
   n->right = r;
   n->ty = ty_int;
+  if (l) { n->pos = l->pos; n->end = l->end; }
+  if (r && r->end > n->end) n->end = r->end;
 
   return n;
 }
@@ -923,75 +1449,178 @@ static int is_lit(struct node_t* n) {
   return n->type == NODE_NUM;
 }
 
+static int is_flit(struct node_t* n) {
+  return n->type == NODE_FNUM;
+}
+
+static int is_anylit(struct node_t* n) {
+  return n->type == NODE_NUM || n->type == NODE_FNUM;
+}
+
+static int is_float_ty(struct type_t* t) {
+  return t->kind == TY_FLOAT;
+}
+
+static int is_num_ty(struct type_t* t) {
+  return t->kind == TY_INT || t->kind == TY_FLOAT;
+}
+
+static struct node_t* new_fnum(double v) {
+  struct node_t* n = calloc(1, sizeof(struct node_t));
+  n->type = NODE_FNUM;
+  n->fnum = v;
+  n->ty = ty_f64;
+  return n;
+}
+
+static int is_lvalue(struct node_t* n) {
+  return n->type == NODE_VAR || n->type == NODE_GVAR || n->type == NODE_DEREF || n->type == NODE_MEMBER;
+}
+
 static int lit_fits(long long v, struct type_t* t) {
   if (t->kind == TY_PTR) return v == 0;
+  if (t->kind == TY_FLOAT) return 1;
+  if (t->kind != TY_INT) return 0;
   if (t == ty_bool)      return v == 0 || v == 1;
+  if (t->size == 8)      return t->is_signed ? 1 : v >= 0;
   int bits = t->size * 8;
   if (t->is_signed) return v >= -(1LL << (bits - 1)) && v <= (1LL << (bits - 1)) - 1;
   return v >= 0 && v <= (1LL << bits) - 1;
 }
 
+static void check_lit_at(long long v, struct type_t* t, int pos, int end) {
+  if (lit_fits(v, t)) return;
+  char* tn = type_name(t);
+  char* help = NULL;
+  if (t->kind == TY_INT && t != ty_bool && t->size < 8) {
+    int bits = t->size * 8;
+    if (t->is_signed) help = fmt_msg("'%s' holds %lld to %lld", tn, -(1LL << (bits - 1)), (1LL << (bits - 1)) - 1);
+    else help = fmt_msg("'%s' holds 0 to %lld", tn, (1LL << bits) - 1);
+  } else if (t == ty_bool) {
+    help = fmt_msg("'bool' holds only 0 and 1");
+  } else if (t->kind == TY_PTR) {
+    help = fmt_msg("the only number a pointer takes is 0; cast other addresses, e.g. (%s)0x1000", tn);
+  }
+  report_at(pos, end, help, "literal %lld does not fit in '%s'", v, tn);
+}
+
 static void check_lit(long long v, struct type_t* t) {
-  if (!lit_fits(v, t)) {
-    fprintf(stderr, "parse error: literal %lld does not fit the type\n", v);
-    exit(1);
+  check_lit_at(v, t, err_pos, err_end);
+}
+
+static void check_lit_node(struct node_t* n, struct type_t* t) {
+  if (n->big) {
+    if (t == ty_u64 || t->kind == TY_FLOAT) return;
+    char* tn = type_name(t);
+    report_at(n->pos, n->end, "only 'u64' holds numbers above 9223372036854775807", "literal %llu does not fit in '%s'", (unsigned long long)n->num_val, tn);
+  }
+  check_lit_at(n->num_val, t, n->pos, n->end);
+}
+
+static struct node_t* fold_float(struct node_t* l, struct node_t* r, enum node_type_t t) {
+  double a = is_flit(l) ? l->fnum : (double)l->num_val;
+  double b = !r ? 0 : is_flit(r) ? r->fnum : (double)r->num_val;
+  switch (t) {
+    case NODE_NEG: return new_fnum(-a);
+    case NODE_ADD: return new_fnum(a + b);
+    case NODE_SUB: return new_fnum(a - b);
+    case NODE_MUL: return new_fnum(a * b);
+    case NODE_DIV: return new_fnum(a / b);
+    default: return NULL;
   }
 }
 
 static struct node_t* fold(struct node_t* l, struct node_t* r, enum node_type_t t) {
-  if (!is_lit(l) || (r && !is_lit(r))) return NULL;
-  long long a = l->num_val, b = r ? r->num_val : 0, v;
+  if (!is_anylit(l) || (r && !is_anylit(r))) return NULL;
+  if (l->big || (r && r->big)) return NULL;
+  if (is_flit(l) || (r && is_flit(r))) return fold_float(l, r, t);
+  long long a = l->num_val, b = r ? r->num_val : 0, v = 0;
+  int over = 0;
   switch (t) {
-    case NODE_NEG:  v = -a; break;
+    case NODE_NEG:  over = __builtin_sub_overflow(0, a, &v); break;
     case NODE_BNOT: v = ~a; break;
-    case NODE_ADD:  v = a + b; break;
-    case NODE_SUB:  v = a - b; break;
-    case NODE_MUL:  if (__builtin_mul_overflow(a, b, &v)) v = 1LL << 40; break;
+    case NODE_ADD:  over = __builtin_add_overflow(a, b, &v); break;
+    case NODE_SUB:  over = __builtin_sub_overflow(a, b, &v); break;
+    case NODE_MUL:  over = __builtin_mul_overflow(a, b, &v); break;
     case NODE_DIV:  if (b == 0) return NULL; v = a / b; break;
     case NODE_MOD:  if (b == 0) return NULL; v = a % b; break;
     case NODE_BAND: v = a & b; break;
     case NODE_BOR:  v = a | b; break;
     case NODE_BXOR: v = a ^ b; break;
-    case NODE_SLL:  if (b < 0 || b > 32) return NULL; v = a << b; break;
-    case NODE_SRA:  if (b < 0 || b > 32) return NULL; v = a >> b; break;
+    case NODE_SLL:  if (b < 0 || b > 62) return NULL; v = (long long)((unsigned long long)a << b); over = (v >> b) != a; break;
+    case NODE_SRA:  if (b < 0 || b > 63) return NULL; v = a >> b; break;
     default: return NULL;
   }
-  if (v < -(1LL << 32) || v > 0xFFFFFFFFLL) {
-    fprintf(stderr, "parse error: constant overflow\n");
-    exit(1);
-  }
+  if (over) fail("constant overflow");
   return new_num(v);
 }
 
 
 static struct node_t* new_arith(struct node_t* l, struct node_t* r, enum node_type_t t) {
   struct node_t* f = fold(l, r, t);
-  if (f) return f;
+  if (f) {
+    f->pos = l->pos;
+    f->end = r ? r->end : l->end;
+    return f;
+  }
+  int sp = l->pos, se = r ? r->end : l->end;
+
+  if (is_float_ty(l->ty) || (r && is_float_ty(r->ty))) {
+    if (t != NODE_ADD && t != NODE_SUB && t != NODE_MUL && t != NODE_DIV && t != NODE_MOD && t != NODE_NEG) {
+      report_at(sp, se, "cast to an integer first if you really mean the bits", "bitwise operators and shifts need integers, not floats");
+    }
+    if (!is_num_ty(l->ty) || (r && !is_num_ty(r->ty))) report_at(sp, se, NULL, "invalid operands");
+    struct type_t* fty;
+    if (!r) fty = l->ty;
+    else if (is_anylit(l)) fty = r->ty;
+    else if (is_anylit(r)) fty = l->ty;
+    else if (!same_type(l->ty, r->ty)) {
+      char* a = type_name(l->ty); char* b = type_name(r->ty);
+      report_at(sp, se, mix_help(l->ty, r->ty), "type mismatch: cannot mix '%s' and '%s'", a, b);
+    }
+    else fty = l->ty;
+    if (!is_float_ty(fty)) {
+      char* a = type_name(fty);
+      report_at(sp, se, fmt_msg("a float literal needs a float; cast the other side, e.g. (f64)x, or write an integer"), "type mismatch: a float literal cannot mix with '%s'", a);
+    }
+    struct node_t* fn = new_bin(l, r, t);
+    fn->ty = fty;
+    return fn;
+  }
 
   if (l->ty->kind != TY_INT || (r && r->ty->kind != TY_INT)) {
-    fprintf(stderr, "parse error: invalid operands (pointer)\n");
-    exit(1);
+    struct type_t* bad = l->ty->kind != TY_INT ? l->ty : r->ty;
+    char* bn = type_name(bad);
+    const char* help = bad->kind == TY_STRUCT ? "use one of its fields instead" : bad->kind == TY_PTR ? "only + and - work on pointers" : NULL;
+    report_at(sp, se, help, "cannot do arithmetic on '%s'", bn);
   }
 
   struct type_t* ty;
   if (!r || t == NODE_SLL || t == NODE_SRA) {
-    ty = is_lit(l) ? ty_int : l->ty;
+    ty = l->ty;
   } else if (is_lit(l)) {
-    check_lit(l->num_val, r->ty);
+    check_lit_node(l, r->ty);
     ty = r->ty;
   } else if (is_lit(r)) {
-    check_lit(r->num_val, l->ty);
+    check_lit_node(r, l->ty);
     ty = l->ty;
   } else if (!same_type(l->ty, r->ty)) {
-    fprintf(stderr, "parse error: type mismatch, mixing types needs a cast\n");
-    exit(1);
+    char* a = type_name(l->ty); char* b = type_name(r->ty);
+    report_at(sp, se, mix_help(l->ty, r->ty), "type mismatch: cannot mix '%s' and '%s'", a, b);
   } else {
     ty = l->ty;
   }
 
+  if ((t == NODE_DIV || t == NODE_MOD) && r && is_lit(r) && r->num_val == 0) {
+    report_at(r->pos, r->end, NULL, "division by zero");
+  }
+  if ((t == NODE_SLL || t == NODE_SRA) && is_lit(r) && !r->big && (r->num_val < 0 || r->num_val >= ty->size * 8)) {
+    char* tn = type_name(ty);
+    report_at(r->pos, r->end, fmt_msg("a '%s' has %d bits, so shift by 0 to %d", tn, ty->size * 8, ty->size * 8 - 1),
+              "shift by %lld is out of range for '%s'", r->num_val, tn);
+  }
   if (ty == ty_bool && t != NODE_BAND && t != NODE_BOR && t != NODE_BXOR) {
-    fprintf(stderr, "parse error: arithmetic on bool\n");
-    exit(1);
+    report_at(sp, se, "cast it to a number first, e.g. (i32)flag", "arithmetic on bool");
   }
 
   struct node_t* n = new_bin(l, r, t);
@@ -1000,27 +1629,56 @@ static struct node_t* new_arith(struct node_t* l, struct node_t* r, enum node_ty
 }
 
 static struct node_t* new_cmp(struct node_t* l, struct node_t* r, enum node_type_t t) {
-  int lp = l->ty->kind == TY_PTR, rp = r->ty->kind == TY_PTR;
+  int lk = l->ty->kind, rk = r->ty->kind;
+  if (lk == TY_FLOAT || rk == TY_FLOAT) {
+    if (!is_num_ty(l->ty) || !is_num_ty(r->ty)) report_at(l->pos, r->end, NULL, "cannot compare these values");
+    int ok = (is_anylit(l) && is_float_ty(r->ty)) || (is_anylit(r) && is_float_ty(l->ty)) ||
+             (is_anylit(l) && is_anylit(r)) || same_type(l->ty, r->ty);
+    if (!ok) {
+      char* a = type_name(l->ty); char* b = type_name(r->ty);
+      report_at(l->pos, r->end, mix_help(l->ty, r->ty), "type mismatch in comparison: '%s' vs '%s'", a, b);
+    }
+    struct node_t* fn = new_bin(l, r, t);
+    fn->ty = ty_bool;
+    return fn;
+  }
+  if ((lk != TY_INT && lk != TY_PTR) || (rk != TY_INT && rk != TY_PTR)) {
+    report_at(l->pos, r->end, lk == TY_STRUCT || rk == TY_STRUCT ? "compare the fields one by one" : NULL, "cannot compare these values");
+  }
+  int lp = lk == TY_PTR, rp = rk == TY_PTR;
   if (lp || rp) {
-    int ok = (lp && rp && same_type(l->ty, r->ty)) ||
+    int ok = (lp && rp && (same_type(l->ty, r->ty) || l->ty->base->kind == TY_VOID || r->ty->base->kind == TY_VOID)) ||
              (lp && is_lit(r) && r->num_val == 0) ||
              (rp && is_lit(l) && l->num_val == 0);
-    if (!ok) { fprintf(stderr, "parse error: type mismatch in comparison\n"); exit(1); }
+    if (!ok) {
+      char* a = type_name(l->ty); char* b = type_name(r->ty);
+      report_at(l->pos, r->end, "pointers compare only with the same pointer type, void*, or 0", "type mismatch in comparison: '%s' vs '%s'", a, b);
+    }
   } else if (is_lit(l) && !is_lit(r)) {
-    check_lit(l->num_val, r->ty);
+    check_lit_node(l, r->ty);
   } else if (is_lit(r) && !is_lit(l)) {
-    check_lit(r->num_val, l->ty);
+    check_lit_node(r, l->ty);
   } else if (!is_lit(l) && !same_type(l->ty, r->ty)) {
-    fprintf(stderr, "parse error: type mismatch in comparison, use a cast\n");
-    exit(1);
+    char* a = type_name(l->ty); char* b = type_name(r->ty);
+    report_at(l->pos, r->end, mix_help(l->ty, r->ty), "type mismatch in comparison: '%s' vs '%s'", a, b);
   }
   struct node_t* n = new_bin(l, r, t);
   n->ty = ty_bool;
   return n;
 }
 
+static void check_scalar(struct node_t* n) {
+  if (n->ty->kind != TY_INT && n->ty->kind != TY_PTR && n->ty->kind != TY_FLOAT) {
+    char* tn = type_name(n->ty);
+    const char* help = n->ty->kind == TY_VOID ? "a void function returns nothing to use" :
+                       n->ty->kind == TY_STRUCT ? "use one of its fields" : NULL;
+    report_at(n->pos, n->end, help, "expected a number or a pointer, found '%s'", tn);
+  }
+}
 
 static struct node_t* new_logic(struct node_t* l, struct node_t* r, enum node_type_t t) {
+  check_scalar(l);
+  if (r) check_scalar(r);
   struct node_t* n = new_bin(l, r, t);
   n->ty = ty_bool;
   return n;
@@ -1049,90 +1707,55 @@ static struct node_t* parse_args(struct parser_t* p, int* args) {
     }
   }
   expect(p,TOK_RPAREN,"expected ')'");
-  if (*args > 8) {
-    fprintf(stderr, "too many args (max 8)\n");
-    exit(1);
-  }
-    return head;
-
+  if (*args > 16) fail("too many args (max 16)");
+  return head;
 }
 
-static struct node_t* new_call(const char* name , int len, struct node_t* args, int nargs) {
+static char* func_signature(struct func_t* f) {
+  char b[1024];
+  char* rn = type_name(f->ret);
+  int n = snprintf(b, sizeof b, "%s %.*s(", rn, f->len, f->name);
+  for (int i = 0; i < f->nparams && n < (int)sizeof b; i++) {
+    char* pn = type_name(f->params[i]);
+    n += snprintf(b + n, sizeof b - n, "%s%s", i ? ", " : "", pn);
+  }
+  if (f->variadic && n < (int)sizeof b) n += snprintf(b + n, sizeof b - n, "%s...", f->nparams ? ", " : "");
+  if (n < (int)sizeof b) snprintf(b + n, sizeof b - n, ")");
+  return strdup(b);
+}
+
+static struct node_t* make_call(struct parser_t* p, const char* name, int len, struct node_t* args, int nargs, int pos) {
+  struct func_t* f = find_func(p, name, len);
+  if (nargs < f->nparams || (nargs > f->nparams && !f->variadic)) {
+    report_at(pos, p->prev_end, fmt_msg("it is declared as: %s", func_signature(f)),
+              "'%.*s' expects %d argument%s, got %d", len, name, f->nparams, f->nparams == 1 ? "" : "s", nargs);
+  }
+  int k = 0;
+  for (struct node_t* a = args; a != NULL; a = a->next, k++) {
+    if (k < f->nparams) check_assign(f->params[k], a);
+    else check_scalar(a);
+  }
+
   struct node_t* node = calloc(1, sizeof(struct node_t));
   node->type  = NODE_CALL;
   node->cname = name;
   node->clen  = len;
   node->args  = args;
   node->nargs = nargs;
-  node->ty    = ty_int;
-
+  node->cfunc = f;
+  node->ty    = f->ret;
+  f->used = 1;
   return node;
 }
 
-
-static struct node_t* make_call(struct parser_t* p, const char* name, int len, struct node_t* args, int nargs) {
-  struct node_t* n = new_call(name, len, args, nargs);
-  for (int i = 0; i < p->nfuncs; i++) {
-    struct func_t* f = &p->funcs[i];
-    if (f->len != len || strncmp(f->name, name, len) != 0) continue;
-    if (f->nparams != nargs) {
-      fprintf(stderr, "parse error: '%.*s' expects %d arguments, got %d\n", len, name, f->nparams, nargs);
-      exit(1);
-    }
-    int k = 0;
-    for (struct node_t* a = args; a != NULL; a = a->next) check_assign(f->params[k++], a);
-    n->ty = f->ret;
-    break;
-  }
-  return n;
-}
-
-static struct node_t* new_num(long long val) { 
+static struct node_t* new_num(long long val) {
   struct node_t* n = calloc(1,sizeof(struct node_t));
   n->type = NODE_NUM;
   n->num_val = val;
-  n->ty = ty_int;
+  n->ty = (val >= -2147483648LL && val <= 2147483647LL) ? ty_int : ty_i64;
 
   return n;
 }
-
-static struct node_t* new_if(struct node_t* cond, struct node_t* then, struct node_t* els) {
-  struct node_t* n = calloc(1, sizeof(struct node_t));
-  n->type = NODE_IF;
-  n->cond = cond;
-  n->then = then;
-  n->els  = els;
-
-  return n;
-}
-
-
-static struct node_t* new_function(struct node_t* bl, const char* name, int len, int n1,int nparams) {
-  struct node_t* n = calloc(1,sizeof(struct node_t));
-
-  n->type = NODE_FUNC;
-  n->funblock = bl;
-  n->fname = name;
-  n->flen = len;
-  n->nlocal = n1;
-  n->nparam = nparams;
-
-  return n;
-}
-
-
-
-static struct node_t* new_while(struct node_t* cond, struct node_t* stmts) {
-  struct node_t* n = calloc(1, sizeof(struct node_t));
-
-  n->type = NODE_WHL;
-  n->cond = cond;
-  n->stmts = stmts;
-
-  return n;
-
-}
-
 
 static struct node_t* new_var(int offset,struct type_t* ty) {
   struct node_t* n = calloc(1, sizeof(struct node_t));
@@ -1145,242 +1768,315 @@ static struct node_t* new_var(int offset,struct type_t* ty) {
 
 
 static void advance(struct parser_t* p) {
-  p->curr = next_token(&(p->lx));
+  p->prev_end = p->curr.end;
+  p->curr = lex_token(&(p->lx));
+}
 
+static char* found_text(struct parser_t* p) {
+  if (p->curr.type == TOK_EOF) return strdup("the end of the file");
+  int n = p->curr.end - p->curr.pos;
+  if (n > 30) n = 30;
+  return fmt_msg("'%.*s'", n, err_src + p->curr.pos);
 }
 
 static void expect(struct parser_t* p,enum token_type_t t, const char* msg){
   if (p->curr.type != t) {
-    fprintf(stderr, "%s\n",msg);
-    exit(1);
+    if (t == TOK_SEMI) report_at(p->prev_end, p->prev_end + 1, "every statement ends with ';'", "%s", msg);
+    report("%s, found %s", msg, found_text(p));
   }
   advance(p);
 }
 
-static struct node_t* parse_func_rest(struct parser_t* p, const char* tname , int tlen, struct type_t* ret) { 
-
-  expect(p, TOK_LPAREN, "expected '('");
-  p->nvars = 0;
-  int nparams = 0;
-
-  if (p->curr.type != TOK_RPAREN) {
-    for (;;) {
-      struct type_t* ty = parse_type(p);
-      if (p->curr.type != TOK_IDENT) {
-        fprintf(stderr, "expected parameter name\n");
-        exit(1);
-      }
-      declare_var(p, p->curr.name, p->curr.len, ty);   // the PARAMETER's name
-      advance(p);                                  // consume it
-      nparams++;
-      if (p->curr.type == TOK_COMMA) { advance(p); continue; }
-      break;
-    }
-  }
-
-  expect(p, TOK_RPAREN, "expected ')'");
-
-
-  if (nparams > 8) { fprintf(stderr, "too many params (max 8)\n"); exit(1); }
-  if (p->nfuncs == 64) { fprintf(stderr, "too many functions\n"); exit(1); }
-  for (int i = 0; i < p->nfuncs; i++) {
-    if (p->funcs[i].len == tlen && strncmp(p->funcs[i].name, tname, tlen) == 0) {
-      fprintf(stderr, "redefined function '%.*s'\n", tlen, tname);
-      exit(1);
-    }
-  }
-  struct func_t* f = &p->funcs[p->nfuncs++];
-  f->name = tname;
-  f->len = tlen;
-  f->ret = ret;
-  f->nparams = nparams;
-  for (int i = 0; i < nparams; i++) f->params[i] = p->vars[i].ty;
-  p->cur_ret = ret;
-
-  if (p->curr.type != TOK_LBRACE) {
-    fprintf(stderr,"expected '{'\n");
-    exit(1);
-  }
-  struct node_t* bdy = parse_stmt(p);
-
-  return new_function(bdy, tname, tlen, p->nvars,nparams);
-
-  
-
+// arrays turn into a pointer to their first element when used as a value
+static struct node_t* decay(struct node_t* n) {
+  if (n->ty->kind != TY_ARRAY) return n;
+  struct node_t* a = new_bin(n, NULL, NODE_ADDR);
+  a->ty = ptr_to(n->ty->base);
+  a->pos = n->pos;
+  a->end = n->end;
+  return a;
 }
 
-static struct node_t* parse_top_lvl(struct parser_t* p) {
-  struct type_t* ty = parse_type(p);
-
-  if (p->curr.type != TOK_IDENT) {
-    fprintf(stderr, "expected function name\n");
-    exit(1);
+static struct node_t* new_deref(struct node_t* ptr) {
+  if (ptr->ty->kind != TY_PTR) {
+    char* tn = type_name(ptr->ty);
+    report_at(ptr->pos, ptr->end, NULL, "cannot dereference a non-pointer ('%s')", tn);
   }
-
-  const char* tname = p->curr.name;
-  int tlen = p->curr.len;
-  advance(p);
-
-  // means a function
-  if (p->curr.type == TOK_LPAREN) {
-    return parse_func_rest(p,tname,tlen,ty); 
-  }
-
-  if (p->curr.type != TOK_ASSIGN && p->curr.type != TOK_SEMI) {
-    fprintf(stderr, "parse error: expected '(' or ';' after '%.*s'\n", tlen, tname);
-    exit(1);
-  }
-
-  int value = 0;
-
-  // global var
-  if (p->curr.type == TOK_ASSIGN) {
-    advance(p);
-    int sign = 1;
-
-    if (p->curr.type == TOK_MINUS) {sign = -1;advance(p);}
-    if (p->curr.type != TOK_NUMBER) {fprintf(stderr,"parse error: global initializer must be a constant\n");exit(1);}
-
-    check_lit(sign * p->curr.num_val, ty);
-    value = (int)(sign * p->curr.num_val); 
-    advance(p);
-    if (p->curr.type != TOK_SEMI && !is_type_tok(p->curr.type)  && p->curr.type != TOK_EOF) {fprintf(stderr,"parse error: global initializer must be a constant\n");exit(1);}
-
-  }
-  expect(p,TOK_SEMI,"expected ';'");
-  declare_global(p, tname, tlen, value, ty);
-
-  return NULL;
-
+  if (ptr->ty->base->kind == TY_VOID) fail_at(ptr, "cast it to a real pointer type first, e.g. (u8*)p", "cannot dereference a void*");
+  struct node_t* n = new_bin(ptr, NULL, NODE_DEREF);
+  n->ty = ptr->ty->base;                       // *(int*) is int
+  return n;
 }
 
-static struct node_t* parse_factor (struct parser_t* p) {
+static struct node_t* new_member(struct parser_t* p, struct node_t* base) {
+  if (base->ty->kind != TY_STRUCT) {
+    char* tn = type_name(base->ty);
+    const char* help = base->ty->kind == TY_PTR && base->ty->base->kind == TY_STRUCT ? "this is a pointer: use '->' instead of '.'" : NULL;
+    report_at(base->pos, base->end, help, "'.' needs a struct, found '%s'", tn);
+  }
+  if (p->curr.type != TOK_IDENT) fail_name(p, "a field name");
+  struct type_t* st = base->ty;
+  for (int i = 0; i < st->nfields; i++) {
+    struct field_t* f = &st->fields[i];
+    if (name_eq(f->name, f->len, p->curr.name, p->curr.len)) {
+      advance(p);
+      struct node_t* n = calloc(1, sizeof(struct node_t));
+      n->type = NODE_MEMBER;
+      n->mbase = base;
+      n->moffset = f->offset;
+      n->ty = f->ty;
+      return n;
+    }
+  }
+  struct suggest_t sg;
+  suggest_start(&sg, p->curr.name, p->curr.len);
+  for (int i = 0; i < st->nfields; i++) suggest_try(&sg, st->fields[i].name, st->fields[i].len);
+  report_help(suggest_text(&sg), "struct '%.*s' has no field '%.*s'", st->name_len, st->name, p->curr.len, p->curr.name);
+}
+
+static struct node_t* parse_primary_inner(struct parser_t* p);
+
+static struct node_t* parse_primary(struct parser_t* p) {
+  int start = p->curr.pos;
+  struct node_t* n = parse_primary_inner(p);
+  n->pos = start;
+  n->end = p->prev_end;
+  return n;
+}
+
+static void suggest_names(struct parser_t* p, struct suggest_t* sg, int want_funcs, int want_vars) {
+  if (want_vars) {
+    for (int i = 0; i < p->nvars; i++) if (!p->vars[i].dead) suggest_try(sg, p->vars[i].name, p->vars[i].len);
+    for (int i = 0; i < p->nglobals; i++) suggest_try(sg, p->globals[i].name, p->globals[i].len);
+    for (int i = 0; i < p->nconsts; i++) suggest_try(sg, p->consts[i].name, p->consts[i].len);
+  }
+  if (want_funcs) {
+    for (int i = 0; i < p->nfuncs; i++) suggest_try(sg, p->funcs[i].name, p->funcs[i].len);
+  }
+}
+
+static struct node_t* parse_primary_inner(struct parser_t* p) {
   if (p->curr.type == TOK_NUMBER) {
     struct node_t* n = new_num(p->curr.num_val);
+    if (p->curr.big) { n->big = 1; n->ty = ty_u64; }
     advance(p);
     return n;
+  }
+
+  if (p->curr.type == TOK_FLOAT) {
+    struct node_t* n = new_fnum(p->curr.fval);
+    advance(p);
+    return n;
+  }
+
+  if (p->curr.type == TOK_STRING) {
+    struct node_t* n = calloc(1, sizeof(struct node_t));
+    n->type = NODE_STR;
+    n->str = p->curr.name;
+    n->slen = p->curr.len;
+    n->ty = ptr_to(ty_u8);
+    advance(p);
+    return n;
+  }
+
+  if (p->curr.type == TOK_SIZEOF) {
+    advance(p);
+    expect(p, TOK_LPAREN, "expected '(' after sizeof");
+    int size;
+    if (is_type_start(p)) {
+      struct type_t* t = parse_type(p);
+      t = parse_array_suffix(p, t);
+      size = t->size;
+    } else {
+      struct node_t* e = parse_expr(p);
+      if (e->type == NODE_ADDR && e->left->ty->kind == TY_ARRAY) size = e->left->ty->size;
+      else size = e->ty->size;
+    }
+    expect(p, TOK_RPAREN, "expected ')'");
+    return new_num(size);
   }
 
   if (p->curr.type == TOK_IDENT) {
     const char* tname = p->curr.name;
     int tlen = p->curr.len;
+    int tpos = p->curr.pos, tend = p->curr.end;
     advance(p);                                   // consume the name
 
     if (p->curr.type == TOK_LPAREN) {
+      if (!find_func(p, tname, tlen)) {
+        struct suggest_t sg;
+        suggest_start(&sg, tname, tlen);
+        suggest_names(p, &sg, 1, 0);
+        char* help = suggest_text(&sg);
+        if (!help) help = "define or declare it above this call (a prototype ends with ';'), or import the file that has it";
+        report_at(tpos, tend, help, "undeclared function '%.*s'", tlen, tname);
+      }
       int n;
       struct node_t* args = parse_args(p, &n);
-      return make_call(p, tname, tlen, args, n); 
+      return make_call(p, tname, tlen, args, n, tpos);
     }
 
     struct var_t* v = find_var(p, tname, tlen);
     if (v) return new_var(v->offset,v->ty);
     struct var_t* g = find_global(p, tname, tlen);
+    if (g && g->sym) return new_gvar(g->sym, (int)strlen(g->sym), g->ty);
     if (g) return new_gvar(tname, tlen, g->ty);
+    struct const_t* c = find_const(p, tname, tlen);
+    if (c) return c->is_float ? new_fnum(c->fval) : new_num(c->val);
 
-    fprintf(stderr, "parse error: undeclared variable '%.*s'\n", tlen, tname);
-    exit(1);
-
-  }
-
-  if (p->curr.type == TOK_MINUS) {
-    advance(p);
-    struct node_t* child = parse_factor(p);
-    
-    return new_arith(child, NULL, NODE_NEG); 
-  }
-
-  if (p->curr.type == TOK_NOT) {
-    advance(p);
-    struct node_t* child = parse_factor(p);
-
-    return new_logic(child, NULL, NODE_NOT);
-  }
-
-  if (p->curr.type == TOK_BNOT) {
-    advance(p);
-    struct node_t* child = parse_factor(p);
-    return new_arith(child,NULL,NODE_BNOT); 
+    struct suggest_t sg;
+    suggest_start(&sg, tname, tlen);
+    suggest_names(p, &sg, 0, 1);
+    char* help = suggest_text(&sg);
+    if (!help && find_func(p, tname, tlen)) help = "this is a function: call it with ()";
+    report_at(tpos, tend, help, "undeclared variable '%.*s'", tlen, tname);
   }
 
   if (p->curr.type == TOK_LPAREN) {
     advance(p);
 
-   
-    if (is_type_tok(p->curr.type)) {
+    if (is_type_start(p)) {
       struct type_t* ty = parse_type(p);
       expect(p, TOK_RPAREN, "expected ')' after cast type");
       struct node_t* child = parse_factor(p);
+      int ck = child->ty->kind, tk = ty->kind;
+      if ((ck != TY_INT && ck != TY_PTR && ck != TY_FLOAT) || (tk != TY_INT && tk != TY_PTR && tk != TY_FLOAT)) fail("can only cast numbers and pointers");
+      if ((ck == TY_FLOAT && tk == TY_PTR) || (ck == TY_PTR && tk == TY_FLOAT)) fail("cannot cast between floats and pointers");
       struct node_t* c = new_bin(child, NULL, NODE_CAST);
       c->ty = ty;
       return c;
     }
 
     struct node_t* n = parse_expr(p);
-    if (p->curr.type != TOK_RPAREN) {
-      fprintf(stderr,"expected ')'\n");
-      exit(1);
-    }
-    advance(p);
+    expect(p, TOK_RPAREN, "expected ')'");
     return n;
+  }
+
+  report("expected a value, found %s", found_text(p));
+}
+
+static struct node_t* parse_postfix(struct parser_t* p) {
+  int start = p->curr.pos;
+  struct node_t* n = parse_primary(p);
+
+  for (;;) {
+    n->pos = start;
+    n->end = p->prev_end;
+    if (p->curr.type == TOK_LBRACKET) {
+      advance(p);
+      struct node_t* idx = parse_expr(p);
+      expect(p, TOK_RBRACKET, "expected ']'");
+      struct node_t* base = decay(n);
+      if (base->ty->kind != TY_PTR) fail("only arrays and pointers can be indexed");
+      if (idx->ty->kind != TY_INT) fail("an index must be an integer");
+      n = new_deref(make_add(base, idx));
+      continue;
+    }
+
+    if (p->curr.type == TOK_DOT) {
+      advance(p);
+      n = new_member(p, n);
+      continue;
+    }
+
+    if (p->curr.type == TOK_ARROW) {
+      advance(p);
+      if (n->ty->kind != TY_PTR || n->ty->base->kind != TY_STRUCT) fail("'->' needs a pointer to a struct");
+      n = new_member(p, new_deref(n));
+      continue;
+    }
+
+    break;
+  }
+
+  n->pos = start;
+  n->end = p->prev_end;
+  return decay(n);
+}
+
+static struct node_t* parse_unary(struct parser_t* p);
+
+// unary operators: the node spans from the operator to the end of its operand
+static struct node_t* parse_factor (struct parser_t* p) {
+  int start = p->curr.pos;
+  struct node_t* n = parse_unary(p);
+  if (n->pos > start || n->end == 0) {
+    n->pos = start;
+    n->end = p->prev_end;
+  }
+  return n;
+}
+
+static struct node_t* parse_unary(struct parser_t* p) {
+  if (p->curr.type == TOK_MINUS) {
+    advance(p);
+    struct node_t* child = parse_factor(p);
+    return new_arith(child, NULL, NODE_NEG);
+  }
+
+  if (p->curr.type == TOK_NOT) {
+    advance(p);
+    struct node_t* child = parse_factor(p);
+    return new_logic(child, NULL, NODE_NOT);
+  }
+
+  if (p->curr.type == TOK_BNOT) {
+    advance(p);
+    struct node_t* child = parse_factor(p);
+    return new_arith(child,NULL,NODE_BNOT);
   }
 
   if (p->curr.type == TOK_STAR) {                  // *e
     advance(p);
     struct node_t* child = parse_factor(p);
-    if (child->ty->kind != TY_PTR) {
-      fprintf(stderr, "parse error: cannot dereference a non-pointer\n");
-      exit(1);
-    }
-    struct node_t* n = new_bin(child, NULL, NODE_DEREF);
-    n->ty = child->ty->base;                       // *(int*) is int
-    return n;
+    return new_deref(child);
   }
 
   if (p->curr.type == TOK_BAND) {                  // &e
     advance(p);
     struct node_t* child = parse_factor(p);
-    if (child->type != NODE_VAR && child->type != NODE_GVAR && child->type != NODE_DEREF) {
-      fprintf(stderr, "parse error: cannot take the address of this expression\n");
-      exit(1);
-    }
+    if (child->type == NODE_ADDR && child->left->ty->kind == TY_ARRAY) return child;   // &arr is the array's address
+    if (!is_lvalue(child)) fail("cannot take the address of this expression");
     struct node_t* n = new_bin(child, NULL, NODE_ADDR);
     n->ty = ptr_to(child->ty);                 // &(int) is int*
     return n;
   }
 
-  fprintf(stderr,"expected '(' or a number\n");
-  exit(1);
-
+  return parse_postfix(p);
 }
 
 
 static struct node_t* make_add(struct node_t* l, struct node_t* r) {
-  if (l->ty->kind == TY_INT && r->ty->kind == TY_INT) return new_arith(l, r, NODE_ADD);
+  if (is_num_ty(l->ty) && is_num_ty(r->ty)) return new_arith(l, r, NODE_ADD);
   if (l->ty->kind == TY_INT && r->ty->kind == TY_PTR) { struct node_t* t = l; l = r; r = t; }
-  if (r->ty->kind == TY_PTR) {
-    fprintf(stderr, "parse error: cannot add two pointers\n");
-    exit(1);
-  }
+  if (l->ty->kind == TY_PTR && r->ty->kind == TY_PTR) fail("cannot add two pointers");
+  if (l->ty->kind != TY_PTR || r->ty->kind != TY_INT) fail("cannot add these values");
+  if (l->ty->base->kind == TY_VOID) fail("pointer arithmetic on void*, cast it first");
   struct node_t* scaled = new_bin(r, new_num(size_of(l->ty->base)), NODE_MUL);
+  scaled->ty = ty_i64;
   struct node_t* n = new_bin(l, scaled, NODE_ADD);
   n->ty = l->ty;
   return n;
 }
 
 static struct node_t* make_sub(struct node_t* l, struct node_t* r) {
-  if (l->ty->kind == TY_INT && r->ty->kind == TY_INT) return new_arith(l, r, NODE_SUB);
-  if (l->ty->kind == TY_INT && r->ty->kind == TY_PTR) {
-    fprintf(stderr, "parse error: cannot subtract a pointer from an int\n");
-    exit(1);
-  }
+  if (is_num_ty(l->ty) && is_num_ty(r->ty)) return new_arith(l, r, NODE_SUB);
+  if (l->ty->kind == TY_INT && r->ty->kind == TY_PTR) fail("cannot subtract a pointer from an int");
+  if (l->ty->kind != TY_PTR) fail("cannot subtract these values");
+  if (l->ty->base->kind == TY_VOID) fail("pointer arithmetic on void*, cast it first");
   if (r->ty->kind == TY_INT) {
     struct node_t* scaled = new_bin(r, new_num(size_of(l->ty->base)), NODE_MUL);
+    scaled->ty = ty_i64;
     struct node_t* n = new_bin(l, scaled, NODE_SUB);
     n->ty = l->ty;
     return n;
   }
+  if (r->ty->kind != TY_PTR || !same_type(l->ty, r->ty)) fail("cannot subtract these pointers");
   struct node_t* bytes = new_bin(l, r, NODE_SUB);
-  return new_bin(bytes, new_num(size_of(l->ty->base)), NODE_DIV);
+  bytes->ty = ty_i64;
+  struct node_t* n = new_bin(bytes, new_num(size_of(l->ty->base)), NODE_DIV);
+  n->ty = ty_i64;
+  return n;
 }
 
 static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* target) {
@@ -1397,8 +2093,7 @@ static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* targ
   if (op != TOK_PLUS_ASSIGN && op != TOK_MINUS_ASSIGN && op != TOK_STAR_ASSIGN &&
       op != TOK_SLASH_ASSIGN && op != TOK_PERCENT_ASSIGN && op != TOK_BAND_ASSIGN &&
       op != TOK_BOR_ASSIGN && op != TOK_BXOR_ASSIGN) {
-    fprintf(stderr, "expected ':='\n");
-    exit(1);
+    report("expected ':='\n");
   }
 
   advance(p);
@@ -1417,11 +2112,24 @@ static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* targ
 }
 
 static void check_assign(struct type_t* target, struct node_t* value) {
+  if (target->kind == TY_ARRAY) fail("cannot assign to an array, assign its elements");
+  if (value->ty->kind == TY_VOID) fail_at(value, "a void function returns nothing; call it on its own line", "a void function has no value");
   if (same_type(target, value->ty)) return;
   if (target->kind == TY_PTR && value->type == NODE_NUM && value->num_val == 0) return;
-  if (target->kind == TY_INT && is_lit(value)) { check_lit(value->num_val, target); return; }
-  fprintf(stderr, "parse error: type mismatch\n");
-  exit(1);
+  if (target->kind == TY_PTR && value->ty->kind == TY_PTR &&
+      (target->base->kind == TY_VOID || value->ty->base->kind == TY_VOID)) return;
+  if (target->kind == TY_INT && is_lit(value)) { check_lit_node(value, target); return; }
+  if (target->kind == TY_FLOAT && is_anylit(value)) return;
+
+  char* want = type_name(target);
+  char* got = type_name(value->ty);
+  int tk = target->kind, vk = value->ty->kind;
+  char* help = NULL;
+  if (is_flit(value) && tk == TY_INT) help = fmt_msg("write an integer, or cast: (%s)%g", want, value->fnum);
+  else if ((tk == TY_INT || tk == TY_FLOAT) && (vk == TY_INT || vk == TY_FLOAT)) help = fmt_msg("use a cast: (%s)(...)", want);
+  else if (tk == TY_PTR && vk == TY_PTR) help = fmt_msg("cast the pointer if you mean it: (%s)(...)", want);
+  else if ((tk == TY_PTR && vk == TY_INT) || (tk == TY_INT && vk == TY_PTR)) help = fmt_msg("converting between numbers and pointers needs a cast: (%s)(...)", want);
+  report_at(value->pos, value->end, help, "type mismatch: expected '%s', found '%s'", want, got);
 }
 
 static struct node_t* parse_term(struct parser_t* p) {
@@ -1442,23 +2150,14 @@ static struct node_t* parse_term(struct parser_t* p) {
 static struct node_t* parse_add(struct parser_t* p) {
   struct node_t* left = parse_term(p);
 
-  while (
-    p->curr.type == TOK_PLUS  || 
-    p->curr.type == TOK_MINUS 
-  ) {
-
-    
-
+  while (p->curr.type == TOK_PLUS || p->curr.type == TOK_MINUS) {
     enum token_type_t op = p->curr.type;
     advance(p);
 
     struct node_t* right = parse_term(p);
     if (op == TOK_PLUS)  left = make_add(left,right);
     if (op == TOK_MINUS) left = make_sub(left,right);
-    
-
   }
-
 
   return left;
 }
@@ -1466,30 +2165,21 @@ static struct node_t* parse_add(struct parser_t* p) {
 static struct node_t* parse_shift(struct parser_t* p) {
   struct node_t* left = parse_add(p);
 
-  while (
-    p->curr.type == TOK_BRSHIFT  || 
-    p->curr.type == TOK_BLSHIFT 
-  ) {
-
-    
-
+  while (p->curr.type == TOK_BRSHIFT || p->curr.type == TOK_BLSHIFT) {
     enum token_type_t op = p->curr.type;
     advance(p);
 
     struct node_t* right = parse_add(p);
     if (op == TOK_BRSHIFT)  left = new_arith(left,right,NODE_SRA);
     if (op == TOK_BLSHIFT) left = new_arith(left,right,NODE_SLL);
-    
-
   }
-
 
   return left;
 }
 
 static struct node_t* parse_band(struct parser_t* p) {
   struct node_t* left = parse_shift(p);
-  
+
   while (p->curr.type == TOK_BAND) {
     advance(p);
     struct node_t* r = parse_shift(p);
@@ -1501,7 +2191,7 @@ static struct node_t* parse_band(struct parser_t* p) {
 
 static struct node_t* parse_bor(struct parser_t* p) {
   struct node_t* left = parse_bxor(p);
-  
+
   while (p->curr.type == TOK_BOR) {
     advance(p);
     struct node_t* r = parse_bxor(p);
@@ -1510,9 +2200,10 @@ static struct node_t* parse_bor(struct parser_t* p) {
 
   return left;
 }
+
 static struct node_t* parse_bxor(struct parser_t* p) {
-    struct node_t* left = parse_band(p);
-  
+  struct node_t* left = parse_band(p);
+
   while (p->curr.type == TOK_BXOR) {
     advance(p);
     struct node_t* r = parse_band(p);
@@ -1539,13 +2230,7 @@ static struct node_t* parse_equality(struct parser_t* p) {
 static struct node_t* parse_relational(struct parser_t* p) {
   struct node_t* left = parse_bor(p);
 
-  while (
-    p->curr.type == TOK_GT ||
-    p->curr.type == TOK_GE ||
-    p->curr.type == TOK_LT ||
-    p->curr.type == TOK_LE 
-  ) 
-  {
+  while (p->curr.type == TOK_GT || p->curr.type == TOK_GE || p->curr.type == TOK_LT || p->curr.type == TOK_LE) {
     enum token_type_t op = p->curr.type;
     advance(p);
     struct node_t* right = parse_bor(p);
@@ -1557,163 +2242,6 @@ static struct node_t* parse_relational(struct parser_t* p) {
 
   return left;
 }
-
-static struct node_t* parse_stmt_list(struct parser_t* p, enum token_type_t stop) {
-  struct node_t* head = NULL;
-  struct node_t* tail = NULL;
-
-  struct node_t* s = NULL;
-
-  while (p->curr.type != stop) {
-    if (p->curr.type == TOK_EOF) {
-      fprintf(stderr,"parse error: expected '}'\n");
-      exit(1);
-    }
-
-    s = parse_stmt(p);
-
-    if (!head) head = s;
-    else tail->next = s;
-    tail = s;
-
-  }
-
-  return head;
-}
-
-
-static struct node_t* parse_program(struct parser_t* p) {
-  struct node_t* head = NULL;
-  struct node_t* tail = NULL;
-
-  struct node_t* s = NULL;
-
-
-  while (p->curr.type != TOK_EOF) {
-    s = parse_top_lvl(p);
-    if (!s) continue;
-    if (!head) head = s;
-    else tail->next = s;
-    tail = s;
-  }
-
-  return head;
-}
-
-static struct node_t* parse_stmt(struct parser_t* p) {
-
-  if (p->curr.type == TOK_PRINT) {
-      expect(p,TOK_PRINT,"expected print");
-      expect(p,TOK_LPAREN,"expected '('");
-      struct node_t* v = parse_expr(p);
-      expect(p,TOK_RPAREN,"expected ')'");
-      expect(p,TOK_SEMI,"expected ';'");
-      return new_bin(v,NULL,NODE_PRINT);
-  }
-
-  if (p->curr.type == TOK_LBRACE) {
-    advance(p);
-    struct node_t* body = parse_stmt_list(p,TOK_RBRACE);
-    expect(p,TOK_RBRACE,"'}'");
-    return new_bin(body,NULL,NODE_BLOCK);
-  }
-
-  if (p->curr.type == TOK_IF) {
-    advance(p);
-    expect(p,TOK_LPAREN,"expected '(' after if\n");
-    struct node_t* cond = parse_expr(p);
-    expect(p,TOK_RPAREN,"expected ')' after if\n");
-    struct node_t* stmt = parse_stmt(p);
-    struct node_t* els  = NULL;
-
-    if (p->curr.type == TOK_ELSE) {
-      advance(p);
-      els = parse_stmt(p);
-      
-    }
-
-    return new_if(cond,stmt,els);
-  }
-
-  if (p->curr.type == TOK_RET) {
-    advance(p);
-    struct node_t* val = parse_expr(p);
-    expect(p,TOK_SEMI,"expected ';'");
-    check_assign(p->cur_ret, val);
-    return new_bin(val,NULL,NODE_RET);
-  }
-
-  if (p->curr.type == TOK_WHL) {
-    advance(p);
-    expect(p,TOK_LPAREN,"expected '(' after while\n");
-    struct node_t* cond = parse_expr(p);
-    expect(p,TOK_RPAREN,"expected ')' after while\n");
-    struct node_t* stmt = parse_stmt(p);
-
-    return new_while(cond,stmt);
-  }
-
-  if (is_type_tok(p->curr.type)) {
-    struct type_t* ty = parse_type(p);
-    if (p->curr.type != TOK_IDENT) {
-      fprintf(stderr,"expected variable name\n");
-      exit(1);
-    }
-
-    const char* name = p->curr.name;
-    int len = p->curr.len;
-    advance(p);
-    expect(p,TOK_ASSIGN, "expected ':='");
-    struct node_t* value = parse_expr(p);
-    check_assign(ty, value);
-    int offset = declare_var(p,name,len,ty);
-    expect(p,TOK_SEMI, "expected ';'");
-
-    return new_bin(new_var(offset,ty),value,NODE_ASSIGN);
-
-  }
-
-  if (p->curr.type == TOK_STAR) {
-    struct node_t* target = parse_factor(p);
-    struct node_t* v = parse_assign_value(p, target);
-    expect(p,TOK_SEMI, "expected ';'");
-    check_assign(target->ty, v);
-
-    return new_bin(target,v,NODE_ASSIGN);
-  }
-
-  if (p->curr.type == TOK_IDENT) {
-    const char* tname = p->curr.name;
-    int tlen = p->curr.len;
-    advance(p);                                   // consume the name
-
-    if (p->curr.type == TOK_LPAREN) {
-      int n;
-      struct node_t* args = parse_args(p, &n);
-      expect(p, TOK_SEMI, "expected ';'");
-      return make_call(p, tname, tlen, args, n);
-    }
-
-    struct node_t* target;
-    struct var_t* v = find_var(p, tname, tlen);
-    struct var_t* g = find_global(p, tname, tlen);
-    if (v) target = new_var(v->offset,v->ty);
-    else if (g) target = new_gvar(tname, tlen, g->ty);
-    else {
-      fprintf(stderr, "parse error: undeclared variable '%.*s'\n", tlen, tname);
-      exit(1);
-    }
-    struct node_t* value = parse_assign_value(p, target);
-    expect(p, TOK_SEMI, "expected ';'");
-    check_assign(target->ty, value);
-    return new_bin(target, value, NODE_ASSIGN);
-  }
-
-  fprintf(stderr, "parse error: expected a statement\n");
-  exit(1);
-
-}
-
 
 static struct node_t* parse_and(struct parser_t* p) {
   struct node_t* left = parse_equality(p);
@@ -1739,385 +2267,2111 @@ static struct node_t* parse_or (struct parser_t* p) {
   return left;
 }
 
-
 static struct node_t* parse_expr(struct parser_t* p) {
   return parse_or(p);
 }
 
+//==== statements =====================================================================
 
+// T name;   T name := value;   T name[4];   (no ';')
+static struct node_t* parse_decl(struct parser_t* p) {
+  struct type_t* ty = parse_type(p);
+  if (p->curr.type != TOK_IDENT) fail_name(p, "a variable name");
 
-//==============================================================================================================//
-//===============================================     EMITTER    ===============================================//
-//==============================================================================================================//
+  const char* name = p->curr.name;
+  int len = p->curr.len;
+  advance(p);
+  ty = parse_array_suffix(p, ty);
+  check_object_type(ty);
 
-// emitters helpers
-// returns "lb", "lbu", "lh", "lhu" or "lw"
-static const char* load_ins(struct type_t* t)  { 
-  if (t->is_signed) {
-    switch (t->size) {
-      case 1: return "lb";
-      case 2: return "lh";
-      case 4: return "lw";
-      default: fprintf(stderr, "super duper error go fuck urself ahmad\n"); exit(1);
+  struct node_t* value = NULL;
+  if (p->curr.type == TOK_ASSIGN) {
+    advance(p);
+    value = parse_expr(p);
+    check_assign(ty, value);
+  }
+
+  int offset = declare_var(p,name,len,ty);
+  return new_bin(new_var(offset,ty),value,NODE_ASSIGN);
+}
+
+// a declaration, an assignment, x++, or a call (no ';')
+static struct token_t peek(struct parser_t* p) {
+  struct lexer_t tmp = p->lx;
+  int sp = err_pos, se = err_end, sl = err_line;
+  struct token_t t = lex_token(&tmp);
+  err_pos = sp; err_end = se; err_line = sl;
+  return t;
+}
+
+static struct node_t* parse_simple(struct parser_t* p) {
+  if (is_type_start(p)) return parse_decl(p);
+
+  // 'Foo x ...' where Foo is not a type: a declaration with an unknown type
+  if (p->curr.type == TOK_IDENT && peek(p).type == TOK_IDENT && !find_var(p, p->curr.name, p->curr.len)) {
+    parse_type(p);
+  }
+
+  struct node_t* lhs = parse_expr(p);
+  enum token_type_t op = p->curr.type;
+
+  if (op == TOK_ASSIGN || op == TOK_INC || op == TOK_DEC ||
+      (op >= TOK_PLUS_ASSIGN && op <= TOK_BXOR_ASSIGN)) {
+    if (lhs->type == NODE_ADDR && lhs->left->ty->kind == TY_ARRAY) fail("cannot assign to an array, assign its elements");
+    if (!is_lvalue(lhs)) fail("cannot assign to this");
+    struct node_t* value = parse_assign_value(p, lhs);
+    check_assign(lhs->ty, value);
+    return new_bin(lhs, value, NODE_ASSIGN);
+  }
+
+  if (lhs->type == NODE_CALL) return lhs;
+
+  if (is_lvalue(lhs)) fail("expected ':='");
+  fail("expected a statement");
+  return NULL;
+}
+
+static struct node_t* parse_stmt_list(struct parser_t* p, enum token_type_t stop) {
+  struct node_t* head = NULL;
+  struct node_t* tail = NULL;
+
+  while (p->curr.type != stop) {
+    if (p->curr.type == TOK_EOF) fail("expected '}'");
+
+    struct node_t* s = parse_stmt(p);
+    if (!s) continue;
+
+    if (!head) head = s;
+    else tail->next = s;
+    tail = s;
+  }
+
+  return head;
+}
+
+static struct node_t* parse_stmt(struct parser_t* p) {
+
+  if (p->curr.type == TOK_SEMI) {
+    advance(p);
+    return NULL;
+  }
+
+  if (p->curr.type == TOK_PRINT) {
+      advance(p);
+      expect(p,TOK_LPAREN,"expected '('");
+      struct node_t* v = parse_expr(p);
+      check_scalar(v);
+      expect(p,TOK_RPAREN,"expected ')'");
+      expect(p,TOK_SEMI,"expected ';'");
+      return new_bin(v,NULL,NODE_PRINT);
+  }
+
+  if (p->curr.type == TOK_LBRACE) {
+    advance(p);
+    p->depth++;
+    struct node_t* body = parse_stmt_list(p,TOK_RBRACE);
+    scope_exit(p);
+    p->depth--;
+    expect(p,TOK_RBRACE,"'}'");
+    return new_bin(body,NULL,NODE_BLOCK);
+  }
+
+  if (p->curr.type == TOK_IF) {
+    advance(p);
+    expect(p,TOK_LPAREN,"expected '(' after if");
+    struct node_t* cond = parse_expr(p);
+    check_scalar(cond);
+    expect(p,TOK_RPAREN,"expected ')' after if");
+    struct node_t* stmt = parse_stmt(p);
+    struct node_t* els  = NULL;
+
+    if (p->curr.type == TOK_ELSE) {
+      advance(p);
+      els = parse_stmt(p);
+    }
+
+    struct node_t* n = calloc(1, sizeof(struct node_t));
+    n->type = NODE_IF;
+    n->cond = cond;
+    n->then = stmt ? stmt : new_bin(NULL, NULL, NODE_BLOCK);
+    n->els  = els;
+    return n;
+  }
+
+  if (p->curr.type == TOK_RET) {
+    advance(p);
+    if (p->curr.type == TOK_SEMI) {
+      if (p->cur_ret->kind != TY_VOID) fail("this function must return a value");
+      advance(p);
+      return new_bin(NULL,NULL,NODE_RET);
+    }
+    if (p->cur_ret->kind == TY_VOID) fail("a void function cannot return a value");
+    struct node_t* val = parse_expr(p);
+    expect(p,TOK_SEMI,"expected ';'");
+    check_assign(p->cur_ret, val);
+    return new_bin(val,NULL,NODE_RET);
+  }
+
+  if (p->curr.type == TOK_WHL) {
+    advance(p);
+    expect(p,TOK_LPAREN,"expected '(' after while");
+    struct node_t* cond = parse_expr(p);
+    check_scalar(cond);
+    expect(p,TOK_RPAREN,"expected ')' after while");
+    p->loop_depth++;
+    struct node_t* stmt = parse_stmt(p);
+    p->loop_depth--;
+
+    struct node_t* n = calloc(1, sizeof(struct node_t));
+    n->type = NODE_WHL;
+    n->wcond = cond;
+    n->stmts = stmt ? stmt : new_bin(NULL, NULL, NODE_BLOCK);
+    return n;
+  }
+
+  if (p->curr.type == TOK_FOR) {
+    advance(p);
+    expect(p,TOK_LPAREN,"expected '(' after for");
+    p->depth++;
+
+    struct node_t* n = calloc(1, sizeof(struct node_t));
+    n->type = NODE_FOR;
+
+    if (p->curr.type != TOK_SEMI) n->finit = parse_simple(p);
+    expect(p,TOK_SEMI,"expected ';' in for");
+    if (p->curr.type != TOK_SEMI) { n->fcond = parse_expr(p); check_scalar(n->fcond); }
+    expect(p,TOK_SEMI,"expected ';' in for");
+    if (p->curr.type != TOK_RPAREN) n->fstep = parse_simple(p);
+    expect(p,TOK_RPAREN,"expected ')' after for");
+
+    p->loop_depth++;
+    struct node_t* body = parse_stmt(p);
+    p->loop_depth--;
+    n->fbody = body ? body : new_bin(NULL, NULL, NODE_BLOCK);
+
+    scope_exit(p);
+    p->depth--;
+    return n;
+  }
+
+  if (p->curr.type == TOK_BREAK || p->curr.type == TOK_CONTINUE) {
+    enum node_type_t t = p->curr.type == TOK_BREAK ? NODE_BREAK : NODE_CONTINUE;
+    if (p->loop_depth == 0) fail("break/continue outside of a loop");
+    advance(p);
+    expect(p,TOK_SEMI,"expected ';'");
+    return new_bin(NULL, NULL, t);
+  }
+
+  struct node_t* s = parse_simple(p);
+  expect(p,TOK_SEMI,"expected ';'");
+  return s;
+}
+
+//==== top level =====================================================================
+
+// does this statement contain a break that leaves the loop it is in (not an inner one)?
+static int has_break(struct node_t* s) {
+  if (!s) return 0;
+  switch (s->type) {
+    case NODE_BREAK: return 1;
+    case NODE_BLOCK: for (struct node_t* c = s->left; c; c = c->next) if (has_break(c)) return 1; return 0;
+    case NODE_IF: return has_break(s->then) || has_break(s->els);
+    default: return 0;   // loops: their breaks are their own
+  }
+}
+
+// does running this statement always end in a return (or loop forever)?
+static int always_returns(struct node_t* s) {
+  if (!s) return 0;
+  switch (s->type) {
+    case NODE_RET: return 1;
+    case NODE_BLOCK: {
+      for (struct node_t* c = s->left; c; c = c->next) if (always_returns(c)) return 1;
+      return 0;
+    }
+    case NODE_IF: return s->els && always_returns(s->then) && always_returns(s->els);
+    case NODE_FOR: return (!s->fcond || (is_lit(s->fcond) && s->fcond->num_val != 0)) && !has_break(s->fbody);
+    case NODE_WHL: return is_lit(s->wcond) && s->wcond->num_val != 0 && !has_break(s->stmts);
+    case NODE_CALL: return name_eq(s->cname, s->clen, "exit", 4) || name_eq(s->cname, s->clen, "abort", 5);
+    default: return 0;
+  }
+}
+
+static void add_function(struct parser_t* p, struct node_t* fn) {
+  if (!p->prog_head) p->prog_head = fn;
+  else p->prog_tail->next = fn;
+  p->prog_tail = fn;
+}
+
+static void parse_func_rest(struct parser_t* p, const char* tname , int tlen, struct type_t* ret, int is_extern) {
+
+  if (ret->kind != TY_VOID) check_object_type(ret);
+  if (ret->kind == TY_STRUCT) fail("functions cannot return a struct, return a pointer");
+
+  expect(p, TOK_LPAREN, "expected '('");
+  p->nvars = 0;
+  p->depth = 1;
+  int nparams = 0;
+  int variadic = 0;
+  struct type_t* ptypes[8];
+
+  if (p->curr.type != TOK_RPAREN) {
+    for (;;) {
+      if (p->curr.type == TOK_ELLIPSIS) {
+        if (!is_extern) fail("'...' is only allowed on extern functions");
+        advance(p);
+        variadic = 1;
+        break;
+      }
+      struct type_t* ty = parse_type(p);
+      if (ty->kind == TY_VOID && nparams == 0 && p->curr.type == TOK_RPAREN) break;   // f(void)
+      check_object_type(ty);
+      if (ty->kind == TY_STRUCT) fail("pass structs by pointer");
+      if (nparams == 8) fail("too many params (max 8)");
+      ptypes[nparams] = ty;
+      if (p->curr.type == TOK_IDENT) {
+        declare_var(p, p->curr.name, p->curr.len, ty);   // the PARAMETER's name
+        advance(p);                                  // consume it
+      } else if (!is_extern && p->curr.type != TOK_RPAREN && p->curr.type != TOK_COMMA) {
+        fail_name(p, "a parameter name");
+      } else {
+        declare_var(p, "", 0, ty);
+        p->vars[p->nvars - 1].dead = 1;
+      }
+      nparams++;
+      if (p->curr.type == TOK_COMMA) { advance(p); continue; }
+      break;
     }
   }
 
+  expect(p, TOK_RPAREN, "expected ')'");
+  p->depth = 0;
+
+  struct func_t* f = find_func(p, tname, tlen);
+  if (f) {
+    int same = f->nparams == nparams && f->variadic == variadic && same_type(f->ret, ret);
+    for (int i = 0; same && i < nparams; i++) same = same_type(f->params[i], ptypes[i]);
+    if (!same) {
+      report("conflicting declaration of '%.*s'\n", tlen, tname);
+    }
+  } else {
+    if (find_global(p, tname, tlen)) fail("a global already has this name");
+    if (p->nfuncs == MAX_FUNCS) fail("too many functions");
+    f = &p->funcs[p->nfuncs++];
+    memset(f, 0, sizeof(*f));
+    f->pos = tname - err_src;
+    f->end = f->pos + tlen;
+    f->src = err_src;
+    f->file = err_file;
+    f->name = tname;
+    f->len = tlen;
+    f->ret = ret;
+    f->nparams = nparams;
+    f->variadic = variadic;
+    for (int i = 0; i < nparams; i++) f->params[i] = ptypes[i];
+  }
+  if (is_extern) f->is_extern = 1;
+
+  // a prototype or an extern: no body
+  if (p->curr.type == TOK_SEMI) {
+    advance(p);
+    return;
+  }
+  if (is_extern) fail("extern functions have no body, end them with ';'");
+
+  if (f->defined) {
+    report("redefined function '%.*s'\n", tlen, tname);
+  }
+  f->defined = 1;
+  p->cur_ret = ret;
+  p->loop_depth = 0;
+
+  if (p->curr.type != TOK_LBRACE) {
+    report("expected '{'\n");
+  }
+  struct node_t* bdy = parse_stmt(p);
+
+  if (ret->kind != TY_VOID && !name_eq(tname, tlen, "main", 4) && !always_returns(bdy)) {
+    char* rn = type_name(ret);
+    report_at(p->prev_end - 1, p->prev_end, fmt_msg("add 'return ...;' before this '}' (it must return a '%s' on every path)", rn),
+              "function '%.*s' can reach its end without returning a value", tlen, tname);
+  }
+
+  struct node_t* fn = calloc(1,sizeof(struct node_t));
+  fn->type = NODE_FUNC;
+  fn->funblock = bdy;
+  fn->fname = tname;
+  fn->flen = tlen;
+  fn->nlocal = p->nvars;
+  fn->nparam = nparams;
+  fn->fret = ret;
+  fn->lvars = malloc(sizeof(struct var_t) * (p->nvars ? p->nvars : 1));
+  memcpy(fn->lvars, p->vars, sizeof(struct var_t) * p->nvars);
+  add_function(p, fn);
+}
+
+static void add_named_type(struct parser_t* p, const char* name, int len, struct type_t* ty) {
+  if (find_named_type(p, name, len)) fail("this type name is already used");
+  if (p->ntypes == MAX_TYPES) fail("too many types");
+  p->types[p->ntypes].name = name;
+  p->types[p->ntypes].len = len;
+  p->types[p->ntypes].ty = ty;
+  p->ntypes++;
+}
+
+// struct Name { T a; T b[4]; }
+static void parse_struct(struct parser_t* p) {
+  advance(p);
+  if (p->curr.type != TOK_IDENT) fail_name(p, "a struct name");
+
+  struct type_t* st = calloc(1, sizeof(struct type_t));
+  st->kind = TY_STRUCT;
+  st->name = p->curr.name;
+  st->name_len = p->curr.len;
+  st->align = 1;
+  add_named_type(p, p->curr.name, p->curr.len, st);   // registered first, so 'Name* next' works inside
+  advance(p);
+  expect(p, TOK_LBRACE, "expected '{' after the struct name");
+
+  int cap = 8;
+  st->fields = malloc(sizeof(struct field_t) * cap);
+  int offset = 0;
+
+  while (p->curr.type != TOK_RBRACE) {
+    if (p->curr.type == TOK_EOF) fail("expected '}'");
+    struct type_t* ft = parse_type(p);
+    if (p->curr.type != TOK_IDENT) fail_name(p, "a field name");
+    const char* fname = p->curr.name;
+    int flen = p->curr.len;
+    advance(p);
+    ft = parse_array_suffix(p, ft);
+    check_object_type(ft);
+    expect(p, TOK_SEMI, "expected ';' after a field");
+
+    for (int i = 0; i < st->nfields; i++) {
+      if (name_eq(st->fields[i].name, st->fields[i].len, fname, flen)) fail("duplicate field name");
+    }
+    if (st->nfields == cap) { cap *= 2; st->fields = realloc(st->fields, sizeof(struct field_t) * cap); }
+
+    offset = align_up(offset, ft->align);
+    struct field_t* f = &st->fields[st->nfields++];
+    f->name = fname;
+    f->len = flen;
+    f->ty = ft;
+    f->offset = offset;
+    offset += ft->size;
+    if (ft->align > st->align) st->align = ft->align;
+  }
+  advance(p);
+  if (p->curr.type == TOK_SEMI) advance(p);
+
+  st->size = align_up(offset, st->align);
+  st->complete = 1;
+}
+
+// enum Name { A, B = 5, C }
+static void parse_enum(struct parser_t* p) {
+  advance(p);
+  if (p->curr.type != TOK_IDENT) fail_name(p, "an enum name");
+  add_named_type(p, p->curr.name, p->curr.len, ty_i32);
+  advance(p);
+  expect(p, TOK_LBRACE, "expected '{' after the enum name");
+
+  long long next = 0;
+  while (p->curr.type != TOK_RBRACE) {
+    if (p->curr.type != TOK_IDENT) fail_name(p, "an enum value name");
+    const char* name = p->curr.name;
+    int len = p->curr.len;
+    advance(p);
+    if (p->curr.type == TOK_ASSIGN) {
+      advance(p);
+      int sign = 1;
+      if (p->curr.type == TOK_MINUS) { sign = -1; advance(p); }
+      if (p->curr.type != TOK_NUMBER) fail("enum values must be numbers");
+      if (p->curr.big) fail("enum values must fit in i32");
+      next = sign * p->curr.num_val;
+      advance(p);
+    }
+    if (find_const(p, name, len)) fail("duplicate enum value name");
+    if (p->nconsts == MAX_CONSTS) fail("too many enum values");
+    check_lit(next, ty_i32);
+    p->consts[p->nconsts].name = name;
+    p->consts[p->nconsts].len = len;
+    p->consts[p->nconsts].val = next;
+    p->nconsts++;
+    next++;
+    if (p->curr.type == TOK_COMMA) { advance(p); continue; }
+    if (p->curr.type != TOK_RBRACE) fail("expected ',' or '}' in enum");
+  }
+  advance(p);
+  if (p->curr.type == TOK_SEMI) advance(p);
+}
+
+char* read_file(const char* path);
+static void parse_file(struct parser_t* p, const char* path, char* src);
+
+// import "file.nc";   paths are relative to the importing file
+static const char* exe_dir = ".";   // folder of the nullc program itself (set in main)
+
+static int is_abs_path(const char* s) {
+#ifdef _WIN32
+  if (s[0] && s[1] == ':') return 1;
+  if (s[0] == '\\') return 1;
+#endif
+  return s[0] == '/';
+}
+
+static int file_exists(const char* path) {
+  FILE* f = fopen(path, "rb");
+  if (!f) return 0;
+  fclose(f);
+  return 1;
+}
+
+static int last_slash(const char* s) {
+  int i = -1;
+  for (int k = 0; s[k]; k++) if (s[k] == '/' || s[k] == '\\') i = k;
+  return i;
+}
+
+// where an import can live, in order:
+//   1. next to the importing file
+//   2. each folder in NULLC_PATH (':' separated; ';' on Windows)
+//   3. next to nullc, in lib/ next to nullc, and in ../lib/nullc (an installed nullc)
+static int resolve_import(struct parser_t* p, const char* rel, char* out, int cap, char* tried, int tcap) {
+  tried[0] = '\0';
+  if (is_abs_path(rel)) {
+    snprintf(out, cap, "%s", rel);
+    snprintf(tried, tcap, "%s", rel);
+    return file_exists(out);
+  }
+
+  int slash = last_slash(p->cur_path);
+  snprintf(out, cap, "%.*s%s", slash + 1, p->cur_path, rel);
+  snprintf(tried, tcap, "%s", out);
+  if (file_exists(out)) return 1;
+
+  const char* env = getenv("NULLC_PATH");
+#ifdef _WIN32
+  char sep = ';';
+#else
+  char sep = ':';
+#endif
+  while (env && *env) {
+    const char* e = strchr(env, sep);
+    int n = e ? (int)(e - env) : (int)strlen(env);
+    if (n > 0) {
+      snprintf(out, cap, "%.*s/%s", n, env, rel);
+      size_t tl = strlen(tried);
+      snprintf(tried + tl, tcap - tl, ", %s", out);
+      if (file_exists(out)) return 1;
+    }
+    env = e ? e + 1 : NULL;
+  }
+
+  const char* sub[] = { "", "lib/", "../lib/nullc/" };
+  for (int i = 0; i < 3; i++) {
+    snprintf(out, cap, "%s/%s%s", exe_dir, sub[i], rel);
+    size_t tl = strlen(tried);
+    snprintf(tried + tl, tcap - tl, ", %s", out);
+    if (file_exists(out)) return 1;
+  }
+  return 0;
+}
+
+static void import_c_header(struct parser_t* p, const char* header, int spos, int send);
+
+static void parse_import(struct parser_t* p) {
+  advance(p);
+  if (p->curr.type != TOK_STRING) fail("expected a file name string after import");
+
+  char path[4096];
+  char tried[8192];
+  const char* rel = p->curr.name;
+  int spos = p->curr.pos, send = p->curr.end;
+  advance(p);
+  expect(p, TOK_SEMI, "expected ';' after import");
+
+  size_t rl = strlen(rel);
+  if (rl > 2 && strcmp(rel + rl - 2, ".h") == 0) {   // a C header
+    for (int i = 0; i < p->nimports; i++) if (strcmp(p->imports[i], rel) == 0) return;
+    if (p->nimports == MAX_IMPORTS) fail("too many imports");
+    p->imports[p->nimports++] = strdup(rel);
+    import_c_header(p, rel, spos, send);
+    return;
+  }
+
+  int found = resolve_import(p, rel, path, sizeof path, tried, sizeof tried);
+
+  for (int i = 0; i < p->nimports; i++) {
+    if (strcmp(p->imports[i], path) == 0) return;   // each file once
+  }
+  if (p->nimports == MAX_IMPORTS) fail("too many imports");
+  p->imports[p->nimports++] = strdup(path);
+
+  char* src = found ? read_file(path) : NULL;
+  if (!src) report_at(spos, send, fmt_msg("looked in: %s", tried), "cannot find '%s'", rel);
+
+  struct lexer_t saved_lx = p->lx;
+  struct token_t saved_tok = p->curr;
+  const char* saved_path = p->cur_path;
+  const char* saved_file = err_file;
+  const char* saved_src = err_src;
+  int saved_prev = p->prev_end;
+
+  parse_file(p, p->imports[p->nimports - 1], src);
+
+  p->lx = saved_lx;
+  p->curr = saved_tok;
+  p->cur_path = saved_path;
+  p->prev_end = saved_prev;
+  err_file = saved_file;
+  err_src = saved_src;
+  err_line = p->curr.line;
+  err_pos = p->curr.pos;
+  err_end = p->curr.end;
+}
+
+static void parse_top_lvl(struct parser_t* p) {
+  if (p->curr.type == TOK_IMPORT) { parse_import(p); return; }
+  if (p->curr.type == TOK_STRUCT) { parse_struct(p); return; }
+  if (p->curr.type == TOK_ENUM)   { parse_enum(p); return; }
+
+  int is_extern = 0;
+  if (p->curr.type == TOK_EXTERN) { is_extern = 1; advance(p); }
+
+  if (!is_type_start(p) && p->curr.type != TOK_IDENT) {
+    report_help("statements go inside a function, like: int main() { ... }", "expected a type, found %s", found_text(p));
+  }
+  struct type_t* ty = parse_type(p);
+
+  if (p->curr.type != TOK_IDENT) {
+    fail_name(p, "a function or variable name");
+  }
+
+  const char* tname = p->curr.name;
+  int tlen = p->curr.len;
+  advance(p);
+
+  // means a function
+  if (p->curr.type == TOK_LPAREN) {
+    parse_func_rest(p,tname,tlen,ty,is_extern);
+    return;
+  }
+  if (is_extern) fail("only functions can be extern");
+
+  ty = parse_array_suffix(p, ty);
+  check_object_type(ty);
+
+  if (p->curr.type != TOK_ASSIGN && p->curr.type != TOK_SEMI) {
+    report("parse error: expected '(' or ';' after '%.*s'\n", tlen, tname);
+  }
+
+  struct var_t* g = declare_global(p, tname, tlen, ty);
+
+  // global var
+  if (p->curr.type == TOK_ASSIGN) {
+    advance(p);
+
+    if (p->curr.type == TOK_STRING) {
+      if (ty->kind != TY_PTR || ty->base->kind != TY_INT || ty->base->size != 1) fail("a string needs a u8* variable");
+      g->init_str = p->curr.name;
+      g->init_strlen = p->curr.len;
+      advance(p);
+    } else {
+      if (ty->kind != TY_INT && ty->kind != TY_PTR && ty->kind != TY_FLOAT) fail("only numbers and pointers can have an initializer");
+      int sign = 1;
+      if (p->curr.type == TOK_MINUS) {sign = -1;advance(p);}
+      if (p->curr.type == TOK_FLOAT || (ty->kind == TY_FLOAT && p->curr.type == TOK_NUMBER)) {
+        if (ty->kind != TY_FLOAT) fail("type mismatch, a float needs a float variable");
+        g->finit = sign * (p->curr.type == TOK_FLOAT ? p->curr.fval : (double)p->curr.num_val);
+        advance(p);
+        expect(p,TOK_SEMI,"expected ';'");
+        return;
+      }
+      if (p->curr.type != TOK_NUMBER) fail("global initializer must be a constant");
+      if (p->curr.big) {
+        if (sign < 0 || ty != ty_u64) report_help("only 'u64' holds numbers above 9223372036854775807", "literal does not fit in '%s'", type_name(ty));
+      } else {
+        check_lit(sign * p->curr.num_val, ty);
+      }
+      g->init = sign * p->curr.num_val;
+      advance(p);
+      enum token_type_t k = p->curr.type;
+      if (k == TOK_PLUS || k == TOK_MINUS || k == TOK_STAR || k == TOK_SLASH || k == TOK_PERCENT ||
+          k == TOK_BAND || k == TOK_BOR || k == TOK_BXOR || k == TOK_BLSHIFT || k == TOK_BRSHIFT || k == TOK_LPAREN) {
+        fail("global initializer must be a constant");
+      }
+    }
+  }
+  expect(p,TOK_SEMI,"expected ';'");
+}
+
+static void check_undefined(struct parser_t* p) {
+  for (int i = 0; i < p->nfuncs; i++) {
+    struct func_t* f = &p->funcs[i];
+    if (f->used && !f->defined && !f->is_extern) {
+      err_src = f->src;
+      err_file = f->file;
+      report_at(f->pos, f->end, "define it somewhere, or mark it 'extern' if it comes from C",
+                "function '%.*s' is declared and called but never defined", f->len, f->name);
+    }
+  }
+}
+
+static void parse_file(struct parser_t* p, const char* path, char* src) {
+  p->lx.src = src;
+  err_src = src;
+  p->lx.curr_pos = 0;
+  p->lx.line = 1;
+  p->cur_path = path;
+  err_file = path;
+  advance(p);
+
+  while (p->curr.type != TOK_EOF) {
+    parse_top_lvl(p);
+  }
+}
+
+//==============================================================================================================//
+//===============================================   C HEADERS    ===============================================//
+//==============================================================================================================//
+// import "math.h";  asks clang to read the header and describe it as JSON (its syntax tree),
+// then turns each C function, struct, enum, typedef, extern variable and simple #define into nullC.
+
+static int run_command(const char* cmd);
+static void append_arg(char* cmd, size_t cap, const char* arg);
+
+//==== a small JSON reader ==============================================================
+
+enum { J_NULL, J_BOOL, J_NUM, J_STR, J_ARR, J_OBJ };
+
+struct json_t {
+  int type;
+  int boolean;
+  double num;
+  char* str;
+  int n;
+  char** keys;
+  struct json_t** items;
+};
+
+struct jreader_t {
+  const char* s;
+  size_t pos;
+  size_t len;
+};
+
+static struct json_t* json_value(struct jreader_t* r);
+
+static void json_ws(struct jreader_t* r) {
+  while (r->pos < r->len && (r->s[r->pos] == ' ' || r->s[r->pos] == '\n' || r->s[r->pos] == '\r' || r->s[r->pos] == '\t')) r->pos++;
+}
+
+static char* json_string(struct jreader_t* r) {
+  r->pos++;   // opening quote
+  size_t cap = 16, n = 0;
+  char* out = malloc(cap);
+  while (r->pos < r->len && r->s[r->pos] != '"') {
+    char c = r->s[r->pos++];
+    if (c == '\\' && r->pos < r->len) {
+      char e = r->s[r->pos++];
+      switch (e) {
+        case 'n': c = '\n'; break;
+        case 't': c = '\t'; break;
+        case 'r': c = '\r'; break;
+        case 'b': c = '\b'; break;
+        case 'f': c = '\f'; break;
+        case 'u': c = '?'; r->pos += 4; break;
+        default: c = e; break;
+      }
+    }
+    if (n + 1 >= cap) { cap *= 2; out = realloc(out, cap); }
+    out[n++] = c;
+  }
+  r->pos++;   // closing quote
+  out[n] = '\0';
+  return out;
+}
+
+static struct json_t* json_value(struct jreader_t* r) {
+  json_ws(r);
+  struct json_t* v = calloc(1, sizeof(struct json_t));
+  if (r->pos >= r->len) return v;
+  char c = r->s[r->pos];
+  if (c == '{' || c == '[') {
+    int obj = c == '{';
+    v->type = obj ? J_OBJ : J_ARR;
+    r->pos++;
+    int cap = 4;
+    v->items = malloc(sizeof(struct json_t*) * cap);
+    if (obj) v->keys = malloc(sizeof(char*) * cap);
+    for (;;) {
+      json_ws(r);
+      if (r->pos >= r->len) break;
+      if (r->s[r->pos] == (obj ? '}' : ']')) { r->pos++; break; }
+      if (r->s[r->pos] == ',') { r->pos++; continue; }
+      if (v->n == cap) {
+        cap *= 2;
+        v->items = realloc(v->items, sizeof(struct json_t*) * cap);
+        if (obj) v->keys = realloc(v->keys, sizeof(char*) * cap);
+      }
+      if (obj) {
+        v->keys[v->n] = json_string(r);
+        json_ws(r);
+        r->pos++;   // ':'
+      }
+      v->items[v->n++] = json_value(r);
+    }
+    return v;
+  }
+  if (c == '"') { v->type = J_STR; v->str = json_string(r); return v; }
+  if (c == 't') { v->type = J_BOOL; v->boolean = 1; r->pos += 4; return v; }
+  if (c == 'f') { v->type = J_BOOL; r->pos += 5; return v; }
+  if (c == 'n') { v->type = J_NULL; r->pos += 4; return v; }
+  v->type = J_NUM;
+  char* end;
+  v->num = strtod(r->s + r->pos, &end);
+  r->pos = end - r->s;
+  return v;
+}
+
+static struct json_t* jget(struct json_t* o, const char* key) {
+  if (!o || o->type != J_OBJ) return NULL;
+  for (int i = 0; i < o->n; i++) if (strcmp(o->keys[i], key) == 0) return o->items[i];
+  return NULL;
+}
+
+static const char* jstr(struct json_t* o, const char* key) {
+  struct json_t* v = jget(o, key);
+  return v && v->type == J_STR ? v->str : NULL;
+}
+
+static int jtrue(struct json_t* o, const char* key) {
+  struct json_t* v = jget(o, key);
+  return v && v->type == J_BOOL && v->boolean;
+}
+
+//==== C types to nullC types ===========================================================
+
+struct cmap_t {
+  const char* name;     // a C typedef name or "struct X"
+  struct type_t* ty;    // NULL = known but can't be used by value (opaque)
+};
+
+static struct cmap_t* cmap;
+static int ncmap, capcmap;
+
+static void cmap_add(const char* name, struct type_t* ty) {
+  if (ncmap == capcmap) {
+    capcmap = capcmap ? capcmap * 2 : 256;
+    cmap = realloc(cmap, sizeof(struct cmap_t) * capcmap);
+  }
+  cmap[ncmap].name = strdup(name);
+  cmap[ncmap].ty = ty;
+  ncmap++;
+}
+
+static struct cmap_t* cmap_find(const char* name) {
+  for (int i = ncmap - 1; i >= 0; i--) if (strcmp(cmap[i].name, name) == 0) return &cmap[i];
+  return NULL;
+}
+
+static struct type_t ty_opaque_ = { .kind = TY_VOID, .size = 0, .align = 1, .complete = 0 };
+static struct type_t* ty_opaque = &ty_opaque_;   // something we can only point at
+
+// remove words that don't change the type's layout
+static void ctype_clean(const char* in, char* out, int cap) {
+  static const char* drop[] = { "const", "volatile", "restrict", "__restrict", "_Nonnull", "_Nullable",
+                                "_Null_unspecified", "__unaligned", "_Atomic", NULL };
+  int n = 0;
+  const char* s = in;
+  while (*s && n < cap - 1) {
+    if (my_isalpha(*s)) {
+      const char* w = s;
+      while (my_isalnum(*s)) s++;
+      int wl = (int)(s - w);
+      int skip = 0;
+      for (int i = 0; drop[i]; i++) if ((int)strlen(drop[i]) == wl && strncmp(w, drop[i], wl) == 0) skip = 1;
+      if (!skip) {
+        if (n > 0 && out[n - 1] != ' ' && my_isalnum(out[n - 1])) out[n++] = ' ';
+        for (int i = 0; i < wl && n < cap - 1; i++) out[n++] = w[i];
+        out[n++] = ' ';
+      }
+      continue;
+    }
+    if (*s == ' ') { s++; continue; }
+    out[n++] = *s++;
+  }
+  while (n > 0 && out[n - 1] == ' ') n--;
+  out[n] = '\0';
+}
+
+static struct type_t* c_builtin(const char* b) {
+  static const struct { const char* c; int kind; int size; int sign; } tab[] = {
+    {"char", TY_INT, 1, 0}, {"signed char", TY_INT, 1, 1}, {"unsigned char", TY_INT, 1, 0},
+    {"short", TY_INT, 2, 1}, {"short int", TY_INT, 2, 1}, {"signed short", TY_INT, 2, 1},
+    {"unsigned short", TY_INT, 2, 0}, {"unsigned short int", TY_INT, 2, 0},
+    {"int", TY_INT, 4, 1}, {"signed", TY_INT, 4, 1}, {"signed int", TY_INT, 4, 1},
+    {"unsigned", TY_INT, 4, 0}, {"unsigned int", TY_INT, 4, 0},
+    {"long", TY_INT, (int)sizeof(long), 1}, {"long int", TY_INT, (int)sizeof(long), 1},
+    {"signed long", TY_INT, (int)sizeof(long), 1},
+    {"unsigned long", TY_INT, (int)sizeof(long), 0}, {"unsigned long int", TY_INT, (int)sizeof(long), 0},
+    {"long long", TY_INT, 8, 1}, {"long long int", TY_INT, 8, 1}, {"signed long long", TY_INT, 8, 1},
+    {"unsigned long long", TY_INT, 8, 0}, {"unsigned long long int", TY_INT, 8, 0},
+    {"float", TY_FLOAT, 4, 1}, {"double", TY_FLOAT, 8, 1},
+    {"_Bool", TY_INT, 1, -1}, {"bool", TY_INT, 1, -1}, {"void", TY_VOID, 0, 0},
+    {NULL, 0, 0, 0}
+  };
+  for (int i = 0; tab[i].c; i++) {
+    if (strcmp(tab[i].c, b) != 0) continue;
+    if (tab[i].kind == TY_VOID) return ty_void;
+    if (tab[i].sign == -1) return ty_bool;
+    if (tab[i].kind == TY_FLOAT) return tab[i].size == 4 ? ty_f32 : ty_f64;
+    switch (tab[i].size * 2 + tab[i].sign) {
+      case 2: return ty_u8;  case 3: return ty_i8;
+      case 4: return ty_u16; case 5: return ty_i16;
+      case 8: return ty_u32; case 9: return ty_i32;
+      case 16: return ty_u64; case 17: return ty_i64;
+    }
+  }
+  return NULL;
+}
+
+// a C type, as clang spells it, to a nullC type; NULL if nullC can't express it
+static struct type_t* c_type(const char* spelled) {
+  char t[512];
+  ctype_clean(spelled, t, sizeof t);
+  int n = (int)strlen(t);
+
+  // function pointers: nullC can hold them as plain pointers
+  if (strstr(t, "(*)") || strstr(t, "(^)")) return ptr_to(ty_void);
+  if (strchr(t, '(')) return NULL;
+
+  // arrays: T[N]
+  if (n > 0 && t[n - 1] == ']') {
+    char* lb = strrchr(t, '[');
+    int len = atoi(lb + 1);
+    *lb = '\0';
+    struct type_t* base = c_type(t);
+    if (!base || base->kind == TY_VOID || !base->complete || len <= 0) return NULL;
+    return array_of(base, len);
+  }
+
+  // pointers
+  int stars = 0;
+  while (n > 0 && (t[n - 1] == '*' || t[n - 1] == ' ')) {
+    if (t[n - 1] == '*') stars++;
+    t[--n] = '\0';
+  }
+
+  struct type_t* base = NULL;
+  if (strncmp(t, "enum ", 5) == 0) base = ty_i32;
+  else if (strncmp(t, "struct ", 7) == 0 || strncmp(t, "union ", 6) == 0) {
+    struct cmap_t* m = cmap_find(t);
+    base = m && m->ty ? m->ty : ty_opaque;
+  }
+  else if ((base = c_builtin(t))) {}
   else {
-    switch (t->size) {
-      case 1: return "lbu";
-      case 2: return "lhu";
-      case 4: return "lw"; // well its stay the same signed or unsigned but what the fuck lol
-      default: fprintf(stderr, "super duper error go fuck urself ahmad\n"); exit(1);
+    struct cmap_t* m = cmap_find(t);
+    if (m) base = m->ty ? m->ty : ty_opaque;
+  }
+  if (!base) return stars ? ptr_to(ty_void) : NULL;
+
+  if (stars == 0) return base == ty_opaque ? NULL : base;
+  if (base == ty_opaque) base = ty_void;     // pointer to something we can't see inside: void*
+  for (int i = 0; i < stars; i++) base = ptr_to(base);
+  return base;
+}
+
+// prefer clang's desugared spelling when it gives one (typedef chains resolved)
+static struct type_t* c_type_of(struct json_t* decl) {
+  struct json_t* ty = jget(decl, "type");
+  const char* q = jstr(ty, "qualType");
+  const char* d = jstr(ty, "desugaredQualType");
+  struct type_t* t = q ? c_type(q) : NULL;
+  if (!t && d) t = c_type(d);
+  return t;
+}
+
+//==== registering what we found ========================================================
+
+static int c_name_ok(struct parser_t* p, const char* name) {
+  if (!name || !name[0] || name[0] == '_') return 0;
+  int len = (int)strlen(name);
+  if (lookup_keyword(name, len) != -1) return 0;
+  return !find_func(p, name, len) && !find_global(p, name, len) && !find_const(p, name, len) && !find_named_type(p, name, len);
+}
+
+static void c_add_const(struct parser_t* p, const char* name, long long v, int is_float, double fv) {
+  if (!c_name_ok(p, name) || p->nconsts == MAX_CONSTS) return;
+  struct const_t* c = &p->consts[p->nconsts++];
+  c->name = strdup(name);
+  c->len = (int)strlen(name);
+  c->val = v;
+  c->is_float = is_float;
+  c->fval = fv;
+}
+
+static void c_struct(struct parser_t* p, struct json_t* d, struct json_t* idmap_ids, struct type_t*** idmap_tys) {
+  (void)idmap_ids; (void)idmap_tys;
+  const char* tag = jstr(d, "tagUsed");
+  const char* name = jstr(d, "name");
+  int union_ = tag && strcmp(tag, "union") == 0;
+  char key[300];
+  if (name) {
+    snprintf(key, sizeof key, "%s %s", union_ ? "union" : "struct", name);
+    if (cmap_find(key) && cmap_find(key)->ty) return;   // already have its definition
+  }
+  if (!jtrue(d, "completeDefinition") || union_) {
+    if (name && !cmap_find(key)) cmap_add(key, NULL);   // opaque
+    return;
+  }
+
+  struct json_t* inner = jget(d, "inner");
+  struct type_t* st = calloc(1, sizeof(struct type_t));
+  st->kind = TY_STRUCT;
+  st->name = name ? strdup(name) : "(unnamed)";
+  st->name_len = (int)strlen(st->name);
+  st->align = 1;
+  int cap = 8, offset = 0, ok = 1;
+  st->fields = malloc(sizeof(struct field_t) * cap);
+  for (int i = 0; inner && i < inner->n && ok; i++) {
+    struct json_t* f = inner->items[i];
+    const char* k = jstr(f, "kind");
+    if (!k) continue;
+    if (strcmp(k, "PackedAttr") == 0 || strcmp(k, "AlignedAttr") == 0) ok = 0;
+    if (strcmp(k, "FieldDecl") != 0) continue;
+    if (jtrue(f, "isBitfield") || !jstr(f, "name")) { ok = 0; break; }
+    struct type_t* ft = c_type_of(f);
+    if (!ft || ft->kind == TY_VOID || !ft->complete) { ok = 0; break; }
+    if (st->nfields == cap) { cap *= 2; st->fields = realloc(st->fields, sizeof(struct field_t) * cap); }
+    offset = align_up(offset, ft->align);
+    struct field_t* fd = &st->fields[st->nfields++];
+    fd->name = strdup(jstr(f, "name"));
+    fd->len = (int)strlen(fd->name);
+    fd->ty = ft;
+    fd->offset = offset;
+    offset += ft->size;
+    if (ft->align > st->align) st->align = ft->align;
+  }
+  if (!ok) {
+    if (name && !cmap_find(key)) cmap_add(key, NULL);
+    return;
+  }
+  st->size = align_up(offset, st->align);
+  st->complete = 1;
+  if (name) {
+    cmap_add(key, st);
+    if (c_name_ok(p, name)) add_named_type(p, st->name, st->name_len, st);
+  }
+  // unnamed structs are picked up by the typedef that names them
+  const char* id = jstr(d, "id");
+  if (id) {
+    char idkey[64];
+    snprintf(idkey, sizeof idkey, "#%s", id);
+    cmap_add(idkey, st);
+  }
+}
+
+static const char* c_record_ref(struct json_t* d) {
+  // a typedef's type tree points at its struct by id: ElaboratedType > RecordType > decl.id
+  struct json_t* inner = jget(d, "inner");
+  for (int i = 0; inner && i < inner->n; i++) {
+    struct json_t* decl = jget(inner->items[i], "decl");
+    if (decl) return jstr(decl, "id");
+    const char* r = c_record_ref(inner->items[i]);
+    if (r) return r;
+  }
+  return NULL;
+}
+
+static void c_typedef(struct parser_t* p, struct json_t* d) {
+  const char* name = jstr(d, "name");
+  if (!name || cmap_find(name)) return;
+  struct type_t* t = NULL;
+  const char* rid = c_record_ref(d);
+  if (rid) {
+    char idkey[64];
+    snprintf(idkey, sizeof idkey, "#%s", rid);
+    struct cmap_t* m = cmap_find(idkey);
+    if (m) t = m->ty;
+  }
+  if (!t) t = c_type_of(d);
+  if (!t) {
+    // a typedef of an opaque struct, or of something nullC can't express
+    struct json_t* ty = jget(d, "type");
+    const char* q = jstr(ty, "qualType");
+    if (q && (strncmp(q, "struct ", 7) == 0 || strncmp(q, "union ", 6) == 0)) {
+      cmap_add(name, NULL);
+      // usable only through a pointer, like FILE*: an incomplete struct type
+      if (c_name_ok(p, name)) {
+        struct type_t* st = calloc(1, sizeof(struct type_t));
+        st->kind = TY_STRUCT;
+        st->name = strdup(name);
+        st->name_len = (int)strlen(name);
+        st->align = 1;
+        add_named_type(p, st->name, st->name_len, st);
+      }
+    }
+    return;
+  }
+  cmap_add(name, t);
+  if (c_name_ok(p, name) && t->kind != TY_VOID) add_named_type(p, strdup(name), (int)strlen(name), t);
+}
+
+static void c_enum(struct parser_t* p, struct json_t* d) {
+  const char* name = jstr(d, "name");
+  if (name) {
+    char key[300];
+    snprintf(key, sizeof key, "enum %s", name);
+    cmap_add(key, ty_i32);
+  }
+  struct json_t* inner = jget(d, "inner");
+  long long next = 0;
+  for (int i = 0; inner && i < inner->n; i++) {
+    struct json_t* c = inner->items[i];
+    if (!jstr(c, "kind") || strcmp(jstr(c, "kind"), "EnumConstantDecl") != 0) continue;
+    struct json_t* ci = jget(c, "inner");
+    if (ci && ci->n > 0) {
+      const char* v = jstr(ci->items[0], "value");
+      if (v) next = strtoll(v, NULL, 10);
+    }
+    c_add_const(p, jstr(c, "name"), next, 0, 0);
+    next++;
+  }
+}
+
+static void c_function(struct parser_t* p, struct json_t* d) {
+  const char* name = jstr(d, "name");
+  if (!c_name_ok(p, name)) return;
+  const char* sc = jstr(d, "storageClass");
+  if (sc && strcmp(sc, "static") == 0) return;   // header-only helpers have no symbol to call
+
+  // return type: everything before the parameter list in "ret (params)"
+  const char* q = jstr(jget(d, "type"), "qualType");
+  if (!q) return;
+  int len = (int)strlen(q), depth = 0, open = -1;
+  for (int i = len - 1; i >= 0; i--) {
+    if (q[i] == ')') depth++;
+    if (q[i] == '(') { depth--; if (depth == 0) { open = i; break; } }
+  }
+  if (open <= 0) return;
+  char rt[512];
+  snprintf(rt, sizeof rt, "%.*s", open, q);
+  struct type_t* ret = c_type(rt);
+  if (!ret || ret->kind == TY_STRUCT || ret->kind == TY_ARRAY) return;
+
+  struct type_t* params[8];
+  int np = 0;
+  struct json_t* inner = jget(d, "inner");
+  for (int i = 0; inner && i < inner->n; i++) {
+    struct json_t* a = inner->items[i];
+    if (!jstr(a, "kind") || strcmp(jstr(a, "kind"), "ParmVarDecl") != 0) continue;
+    if (np == 8) return;
+    struct type_t* t = c_type_of(a);
+    if (!t || t->kind == TY_VOID || t->kind == TY_STRUCT) return;
+    if (t->kind == TY_ARRAY) t = ptr_to(t->base);
+    params[np++] = t;
+  }
+
+  if (p->nfuncs == MAX_FUNCS) return;
+  struct func_t* f = &p->funcs[p->nfuncs++];
+  memset(f, 0, sizeof(*f));
+  f->name = strdup(name);
+  f->len = (int)strlen(name);
+  f->ret = ret;
+  f->nparams = np;
+  for (int i = 0; i < np; i++) f->params[i] = params[i];
+  f->variadic = jtrue(d, "variadic");
+  f->is_extern = 1;
+  f->src = err_src;
+  f->file = err_file;
+}
+
+// every extern variable clang showed us, even __hidden ones, so '#define stdout __stdoutp' can point at it
+static struct cmap_t* cvars;
+static int ncvars, capcvars;
+
+static void c_add_global(struct parser_t* p, const char* name, const char* sym, struct type_t* t) {
+  if (!c_name_ok(p, name) || p->nglobals == MAX_GLOBALS) return;
+  struct var_t* g = &p->globals[p->nglobals++];
+  memset(g, 0, sizeof(*g));
+  g->name = strdup(name);
+  g->len = (int)strlen(name);
+  g->sym = strdup(sym);
+  g->ty = t;
+  g->is_extern = 1;
+}
+
+static void c_variable(struct parser_t* p, struct json_t* d) {
+  const char* name = jstr(d, "name");
+  const char* sc = jstr(d, "storageClass");
+  if (!name || !sc || strcmp(sc, "extern") != 0) return;
+  struct type_t* t = c_type_of(d);
+  if (!t || t->kind == TY_VOID || !t->complete) return;
+  if (ncvars == capcvars) {
+    capcvars = capcvars ? capcvars * 2 : 64;
+    cvars = realloc(cvars, sizeof(struct cmap_t) * capcvars);
+  }
+  cvars[ncvars].name = strdup(name);
+  cvars[ncvars].ty = t;
+  ncvars++;
+  c_add_global(p, name, name, t);
+}
+
+//==== #define constants ==================================================================
+
+struct mexpr_t {
+  const char* s;
+  struct parser_t* p;
+  int ok;
+  int is_float;
+};
+
+static double mx_or(struct mexpr_t* m);
+
+static void mx_ws(struct mexpr_t* m) { while (*m->s == ' ' || *m->s == '\t') m->s++; }
+
+static double mx_atom(struct mexpr_t* m) {
+  mx_ws(m);
+  const char* s = m->s;
+  if (*s == '(') {
+    m->s++;
+    double v = mx_or(m);
+    mx_ws(m);
+    if (*m->s != ')') { m->ok = 0; return 0; }
+    m->s++;
+    return v;
+  }
+  if (*s == '-') { m->s++; return -mx_atom(m); }
+  if (*s == '+') { m->s++; return mx_atom(m); }
+  if (*s == '~') { m->s++; double v = mx_atom(m); return (double)~(long long)v; }
+  if (isnumber_(*s) || (*s == '.' && isnumber_(s[1]))) {
+    char* end;
+    double v;
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) v = (double)strtoull(s, &end, 16);
+    else {
+      unsigned long long iv = strtoull(s, &end, 10);
+      if (*end == '.' || *end == 'e' || *end == 'E') { v = strtod(s, &end); m->is_float = 1; }
+      else v = (double)iv;
+    }
+    while (*end == 'u' || *end == 'U' || *end == 'l' || *end == 'L' || *end == 'f' || *end == 'F') end++;
+    if (my_isalnum(*end)) { m->ok = 0; return 0; }
+    m->s = end;
+    return v;
+  }
+  if (my_isalpha(*s)) {
+    const char* w = s;
+    while (my_isalnum(*s)) s++;
+    struct const_t* c = find_const(m->p, w, (int)(s - w));
+    if (!c) { m->ok = 0; return 0; }
+    m->s = s;
+    if (c->is_float) { m->is_float = 1; return c->fval; }
+    return (double)c->val;
+  }
+  m->ok = 0;
+  return 0;
+}
+
+static double mx_mul(struct mexpr_t* m) {
+  double v = mx_atom(m);
+  for (;;) {
+    mx_ws(m);
+    char c = *m->s;
+    if (c != '*' && c != '/' && c != '%') return v;
+    m->s++;
+    double r = mx_atom(m);
+    if (c == '*') v *= r;
+    else if (r == 0) { m->ok = 0; return 0; }
+    else if (c == '/') v = m->is_float ? v / r : (double)((long long)v / (long long)r);
+    else v = (double)((long long)v % (long long)r);
+  }
+}
+
+static double mx_add(struct mexpr_t* m) {
+  double v = mx_mul(m);
+  for (;;) {
+    mx_ws(m);
+    char c = *m->s;
+    if ((c != '+' && c != '-')) return v;
+    m->s++;
+    double r = mx_mul(m);
+    v = c == '+' ? v + r : v - r;
+  }
+}
+
+static double mx_shift(struct mexpr_t* m) {
+  double v = mx_add(m);
+  for (;;) {
+    mx_ws(m);
+    if ((m->s[0] == '<' && m->s[1] == '<') || (m->s[0] == '>' && m->s[1] == '>')) {
+      int left = m->s[0] == '<';
+      m->s += 2;
+      long long r = (long long)mx_add(m);
+      if (r < 0 || r > 62) { m->ok = 0; return 0; }
+      v = left ? (double)((long long)v << r) : (double)((long long)v >> r);
+      continue;
+    }
+    return v;
+  }
+}
+
+static double mx_or(struct mexpr_t* m) {
+  double v = mx_shift(m);
+  for (;;) {
+    mx_ws(m);
+    char c = *m->s;
+    if ((c != '|' && c != '&' && c != '^') || m->s[1] == c) return v;
+    m->s++;
+    long long r = (long long)mx_shift(m);
+    long long a = (long long)v;
+    v = (double)(c == '|' ? (a | r) : c == '&' ? (a & r) : (a ^ r));
+  }
+}
+
+static void c_macros(struct parser_t* p, const char* text) {
+  // two passes, so a macro can use one defined after it
+  for (int pass = 0; pass < 2; pass++) {
+    const char* line = text;
+    while (line && *line) {
+      const char* next = strchr(line, '\n');
+      int ll = next ? (int)(next - line) : (int)strlen(line);
+      if (ll > 8 && strncmp(line, "#define ", 8) == 0) {
+        const char* nm = line + 8;
+        const char* e = nm;
+        while (my_isalnum(*e)) e++;
+        if (*e == ' ' && nm[0] != '_' && e > nm) {
+          char name[256];
+          snprintf(name, sizeof name, "%.*s", (int)(e - nm), nm);
+          char val[512];
+          snprintf(val, sizeof val, "%.*s", ll - (int)(e + 1 - line), e + 1);
+          // '#define stdout __stdoutp': a name for a C variable
+          int alias = 0;
+          for (int i = 0; i < ncvars && pass == 0; i++) {
+            if (strcmp(cvars[i].name, val) == 0) { c_add_global(p, name, cvars[i].name, cvars[i].ty); alias = 1; break; }
+          }
+          if (!alias && !find_const(p, name, (int)strlen(name))) {
+            struct mexpr_t m = { val, p, 1, 0 };
+            double v = mx_or(&m);
+            mx_ws(&m);
+            if (m.ok && *m.s == '\0') {
+              if (m.is_float) c_add_const(p, name, 0, 1, v);
+              else if (v >= -9.3e18 && v <= 9.3e18) c_add_const(p, name, (long long)v, 0, 0);
+            }
+          }
+        }
+      }
+      line = next ? next + 1 : NULL;
     }
   }
 }
 
-// returns "sb" "sh" "sw"
-static const char* store_ins(struct type_t* t) { 
-  switch (t->size) {
-    case 1: return "sb";
-    case 2: return "sh";
-    case 4: return "sw";
-    default: fprintf(stderr, "super duper error go fuck urself ahmad\n"); exit(1);
+//==== running clang =====================================================================
+
+static char* temp_path(const char* ext) {
+  static int counter = 0;
+  char b[1024];
+#ifdef _WIN32
+  const char* dir = getenv("TEMP");
+  if (!dir) dir = ".";
+  snprintf(b, sizeof b, "%s\\nullc_h_%d_%d%s", dir, (int)_getpid(), counter++, ext);
+#else
+  const char* dir = getenv("TMPDIR");
+  if (!dir) dir = "/tmp";
+  snprintf(b, sizeof b, "%s/nullc_h_%d_%d%s", dir, (int)getpid(), counter++, ext);
+#endif
+  return strdup(b);
+}
+
+static void import_c_header(struct parser_t* p, const char* header, int spos, int send) {
+  char* cfile = temp_path(".c");
+  char* jfile = temp_path(".json");
+  char* mfile = temp_path(".txt");
+  FILE* f = fopen(cfile, "wb");
+  if (!f) report_at(spos, send, NULL, "cannot write a temporary file for '%s'", header);
+  fprintf(f, "#include \"%s\"\n", header);
+  fclose(f);
+
+  // the importing file's folder is searched first, then the usual system folders
+  char dir[4096];
+  int slash = last_slash(p->cur_path);
+  if (slash >= 0) snprintf(dir, sizeof dir, "-I%.*s", slash, p->cur_path);
+  else snprintf(dir, sizeof dir, "-I.");
+
+  const char* cc = getenv("NULLC_CC");
+  char cmd[16384];
+  const char* cflags = getenv("NULLC_CFLAGS");   // e.g. -I/opt/homebrew/include for libraries
+
+  // 1. the declarations, as JSON
+  snprintf(cmd, sizeof cmd, "%s", cc ? cc : "clang");
+  append_arg(cmd, sizeof cmd, "-x");
+  append_arg(cmd, sizeof cmd, "c");
+  append_arg(cmd, sizeof cmd, "-fsyntax-only");
+  append_arg(cmd, sizeof cmd, "-Xclang");
+  append_arg(cmd, sizeof cmd, "-ast-dump=json");
+  append_arg(cmd, sizeof cmd, dir);
+  if (cflags) { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " %s", cflags); }
+  append_arg(cmd, sizeof cmd, cfile);
+  { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " > "); }
+  append_arg(cmd, sizeof cmd, jfile);
+#ifdef _WIN32
+  { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " 2> NUL"); }
+#else
+  { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " 2> /dev/null"); }
+#endif
+  int rc = run_command(cmd);
+  char* json = rc == 0 ? read_file(jfile) : NULL;
+  if (!json) {
+    remove(cfile); remove(jfile);
+    report_at(spos, send, "check the name, or point clang at its folder with NULLC_CFLAGS=-I/path/to/include",
+              "cannot read the C header '%s'", header);
   }
-}  
 
-static int is_unsigned(struct type_t* t) {
-  return t->kind == TY_PTR || (t->size == 4 && !t->is_signed);
+  // 2. the #define list
+  snprintf(cmd, sizeof cmd, "%s", cc ? cc : "clang");
+  append_arg(cmd, sizeof cmd, "-x");
+  append_arg(cmd, sizeof cmd, "c");
+  append_arg(cmd, sizeof cmd, "-E");
+  append_arg(cmd, sizeof cmd, "-dM");
+  append_arg(cmd, sizeof cmd, dir);
+  if (cflags) { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " %s", cflags); }
+  append_arg(cmd, sizeof cmd, cfile);
+  { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " > "); }
+  append_arg(cmd, sizeof cmd, mfile);
+  char* macros = run_command(cmd) == 0 ? read_file(mfile) : NULL;
+  remove(cfile); remove(jfile); remove(mfile);
+
+  struct jreader_t r = { json, 0, strlen(json) };
+  struct json_t* root = json_value(&r);
+  struct json_t* decls = jget(root, "inner");
+  for (int i = 0; decls && i < decls->n; i++) {
+    struct json_t* d = decls->items[i];
+    const char* k = jstr(d, "kind");
+    if (!k || jtrue(d, "isImplicit")) continue;
+    if (strcmp(k, "RecordDecl") == 0) c_struct(p, d, NULL, NULL);
+    else if (strcmp(k, "TypedefDecl") == 0) c_typedef(p, d);
+    else if (strcmp(k, "EnumDecl") == 0) c_enum(p, d);
+    else if (strcmp(k, "FunctionDecl") == 0) c_function(p, d);
+    else if (strcmp(k, "VarDecl") == 0) c_variable(p, d);
+  }
+  if (macros) c_macros(p, macros);
+}
+//==============================================================================================================//
+//===============================================  LLVM EMITTER  ===============================================//
+//==============================================================================================================//
+
+static struct parser_t* ll_p;
+static FILE* ll_out;
+
+// everything the emitter writes goes through here, into the .ll file
+static void out(const char* f, ...) {
+  va_list ap;
+  va_start(ap, f);
+  vfprintf(ll_out, f, ap);
+  va_end(ap);
+}
+static int ll_tmp = 0;
+static int ll_lbl = 0;
+static int ll_term = 0;
+static char* ll_cur;
+static struct type_t* ll_ret;
+
+// string literals, printed at the end of the module
+static const char* ll_strs[65536];
+static int ll_strlens[65536];
+static int ll_nstrs = 0;
+
+// break / continue targets of the loops we are inside
+static char* ll_break_to[256];
+static char* ll_continue_to[256];
+static int ll_nloops = 0;
+
+static char* S(const char* f, ...) {
+  char b[4096];
+  va_list ap;
+  va_start(ap, f);
+  vsnprintf(b, sizeof b, f, ap);
+  va_end(ap);
+  return strdup(b);
 }
 
-static void emit_trunc(struct type_t* t) {
-  if (t->kind != TY_INT || t->size == 4) return;
-  if (t == ty_bool) { printf("snez a0, a0\n"); return; }
-  int sh = 32 - 8 * t->size;
-  if (!t->is_signed && t->size == 1) { printf("andi a0, a0, 255\n"); return; }
-  printf("slli a0, a0, %d\n", sh);
-  printf("%s a0, a0, %d\n", t->is_signed ? "srai" : "srli", sh);
+static int is_aggregate(struct type_t* t) {
+  return t->kind == TY_ARRAY || t->kind == TY_STRUCT;
 }
 
+static const char* lt(struct type_t* t) {
+  if (t->kind == TY_PTR) return "ptr";
+  if (t->kind == TY_VOID) return "void";
+  if (t->kind == TY_FLOAT) return t->size == 4 ? "float" : "double";
+  if (is_aggregate(t)) return S("[%d x i8]", t->size);
+  if (t->size == 1) return "i8";
+  if (t->size == 2) return "i16";
+  if (t->size == 8) return "i64";
+  return "i32";
+}
 
-static int label_count = 0;
-static const char* cur_fname;
-static int cur_flen;
+static char* ll_new_tmp(void) {
+  return S("%%t%d", ++ll_tmp);
+}
 
-static void emit_init(struct parser_t* p) {
-  printf("# nullC rv32 code\n");
+static char* ll_new_label(void) {
+  return S("L%d", ll_lbl++);
+}
 
-  printf(".data\n");
-  for (int i = 0; i < p->nglobals; i++) {
-    printf("%.*s: .word %d\n",p->globals[i].len, p->globals[i].name,p->globals[i].init);
+static void ll_start_block(char* name) {
+  out("%s:\n", name);
+  ll_cur = name;
+  ll_term = 0;
+}
+
+// LLVM wants float constants as the exact bits of a double, in hex
+static char* ll_fconst(double v, struct type_t* t) {
+  if (t->size == 4) v = (double)(float)v;
+  unsigned long long bits;
+  memcpy(&bits, &v, sizeof bits);
+  return S("0x%016llX", bits);
+}
+
+static char* ll_const(long long v, struct type_t* t) {
+  if (t->kind == TY_PTR) return S("null");
+  if (t->kind == TY_FLOAT) return ll_fconst((double)v, t);
+  if (t == ty_bool) return S("%d", v != 0);
+  if (t->size == 8) return S("%lld", v);
+  int bits = t->size * 8;
+  unsigned long long u = (unsigned long long)v & ((1ULL << bits) - 1);
+  long long sv = (u >> (bits - 1)) ? (long long)u - (1LL << bits) : (long long)u;
+  return S("%lld", sv);
+}
+
+static char* ll_conv(char* v, struct type_t* from, struct type_t* to) {
+  if (from->kind == TY_FLOAT || to->kind == TY_FLOAT) {
+    if (from->kind == TY_FLOAT && to == ty_bool) {
+      char* c = ll_new_tmp();
+      out("  %s = fcmp une %s %s, 0.0\n", c, lt(from), v);
+      char* w = ll_new_tmp();
+      out("  %s = zext i1 %s to i8\n", w, c);
+      return w;
+    }
+    if (from->kind == TY_FLOAT && to->kind == TY_FLOAT) {
+      if (from->size == to->size) return v;
+      char* w = ll_new_tmp();
+      out("  %s = %s %s %s to %s\n", w, from->size < to->size ? "fpext" : "fptrunc", lt(from), v, lt(to));
+      return w;
+    }
+    char* w = ll_new_tmp();
+    if (to->kind == TY_FLOAT) out("  %s = %s %s %s to %s\n", w, from->is_signed && from != ty_bool ? "sitofp" : "uitofp", lt(from), v, lt(to));
+    else out("  %s = %s %s %s to %s\n", w, to->is_signed ? "fptosi" : "fptoui", lt(from), v, lt(to));
+    return w;
   }
 
-  printf(".text\n");
-  printf("_start:\n");
-  printf("jal ra, main\n");
-  printf("li a7, 10\n");
-  printf("ecall\n");
+  if (to->kind == TY_PTR) {
+    if (from->kind == TY_PTR) return v;
+    char* x = v;
+    if (from->size < 8) {
+      x = ll_new_tmp();
+      out("  %s = %s %s %s to i64\n", x, from->is_signed ? "sext" : "zext", lt(from), v);
+    }
+    char* w = ll_new_tmp();
+    out("  %s = inttoptr i64 %s to ptr\n", w, x);
+    return w;
+  }
+
+  if (to == ty_bool && from != ty_bool) {
+    char* c = ll_new_tmp();
+    if (from->kind == TY_PTR) out("  %s = icmp ne ptr %s, null\n", c, v);
+    else                      out("  %s = icmp ne %s %s, 0\n", c, lt(from), v);
+    char* w = ll_new_tmp();
+    out("  %s = zext i1 %s to i8\n", w, c);
+    return w;
+  }
+
+  if (from->kind == TY_PTR) {
+    char* w = ll_new_tmp();
+    out("  %s = ptrtoint ptr %s to %s\n", w, v, lt(to));
+    return w;
+  }
+
+  if (from->size == to->size) return v;
+
+  char* w = ll_new_tmp();
+  if (from->size > to->size) out("  %s = trunc %s %s to %s\n", w, lt(from), v, lt(to));
+  else out("  %s = %s %s %s to %s\n", w, from->is_signed ? "sext" : "zext", lt(from), v, lt(to));
+  return w;
 }
 
-static void emit_pop() {
-  printf("lw t1, 0(sp)\n");
-  printf("addi sp, sp, 4\n");
-}
+static char* ll_expr(struct node_t* n);
 
-static void emit_push() {
-  printf("addi sp, sp, -4\n");
-  printf("sw a0, 0(sp)\n"); // push
-  
-}
-
-static void emit_expr(struct node_t* n);
-static void emit_bin(struct node_t* n) {
-    emit_expr(n->left);
-    emit_push();
-    emit_expr(n->right);
-    emit_pop();
-}
-static void emit_expr(struct node_t* n) {
-
-  
+static char* ll_val(struct node_t* n, struct type_t* want) {
+  if (n->type == NODE_FNUM) {
+    if (want->kind == TY_FLOAT) return ll_fconst(n->fnum, want);
+    return ll_conv(ll_fconst(n->fnum, ty_f64), ty_f64, want);
+  }
   if (n->type == NODE_NUM) {
-    printf("li a0,%d\n",(int)n->num_val);
-    return;
-  }
-
-  if (n->type == NODE_NEG) {
-    emit_expr(n->left);
-    printf("sub a0, zero, a0\n");
-    emit_trunc(n->ty);
-    return;
-  }
-
-  if (n->type == NODE_GVAR) {
-    printf("la t0, %.*s\n",n->glen,n->gname); // load addr to temp reg
-    printf("%s a0, 0(t0)\n",load_ins(n->ty)); // load word to reg
-    return;
-  }
-
-    if (n->type == NODE_ADDR) {                       // compute WHERE it lives
-    struct node_t* c = n->left;
-    if (c->type == NODE_VAR)        printf("addi a0, s0, %d\n", c->offset);
-    else if (c->type == NODE_GVAR)  printf("la a0, %.*s\n", c->glen, c->gname);
-    else                            emit_expr(c->left);   // &*q is just q
-    return;
-  }
-
-  if (n->type == NODE_DEREF) {                      // load FROM an address
-    emit_expr(n->left);                             
-    printf("%s a0, 0(a0)\n",load_ins(n->ty));
-    return;
-  }
-
-  if (n->type == NODE_AND) {
-    int id = label_count++;
-    emit_expr(n->left);
-    printf("beqz a0, and_end_%d\n",id);
-    emit_expr(n->right);
-    printf("and_end_%d:\n",id);
-    printf("snez a0,a0\n");
-    return;
-  }
-
-
-  if (n->type == NODE_OR) {
-    int id = label_count++;
-    emit_expr(n->left);
-    printf("bnez a0, or_end_%d\n",id);
-    emit_expr(n->right);
-    printf("or_end_%d:\n",id);
-    printf("snez a0,a0\n");
-    return;
-  }
-
-
-  if (n->type == NODE_NOT) {
-     emit_expr(n->left);
-     printf("seqz a0, a0\n");
-     return;
-  }
-
-  if (n->type == NODE_BNOT) {
-    emit_expr(n->left);
-    printf("not a0, a0\n");
-    emit_trunc(n->ty);
-    return;
-  }
-
-
-  if (n->type == NODE_CAST) {
-    emit_expr(n->left);
-    emit_trunc(n->ty);
-    return;
-  }
-
-  if (n->type == NODE_CALL) {
-    
-    for (struct node_t* a = n->args; a != NULL; a = a->next) {
-      emit_expr(a);
-      emit_push();
+    if (want->kind == TY_PTR && n->num_val != 0) {
+      char* w = ll_new_tmp();
+      out("  %s = inttoptr i64 %lld to ptr\n", w, n->num_val);
+      return w;
     }
-
-    for (int i = n->nargs - 1; i >= 0; i--) {
-      printf("lw a%d, 0(sp)\n",i);
-      printf("addi sp, sp, 4\n");
-    }
-
-    printf("jal ra, %.*s\n",n->clen,n->cname);
-    return;
+    return ll_const(n->num_val, want);
   }
-  
-  if (n->type == NODE_VAR) {
-    printf("%s a0, %d(s0)\n",load_ins(n->ty),n->offset);
-    return;
-  }
-  emit_bin(n);
-  
-  const char* instr;
-  int u = is_unsigned(n->left->ty) || is_unsigned(n->right->ty);
-  
+  return ll_conv(ll_expr(n), n->ty, want);
+}
+
+static char* ll_cond(struct node_t* n) {
+  char* v = ll_expr(n);
+  char* c = ll_new_tmp();
+  if (n->ty->kind == TY_PTR)        out("  %s = icmp ne ptr %s, null\n", c, v);
+  else if (n->ty->kind == TY_FLOAT) out("  %s = fcmp une %s %s, 0.0\n", c, lt(n->ty), v);
+  else                              out("  %s = icmp ne %s %s, 0\n", c, lt(n->ty), v);
+  return c;
+}
+
+static char* ll_bool(char* i1) {
+  char* w = ll_new_tmp();
+  out("  %s = zext i1 %s to i8\n", w, i1);
+  return w;
+}
+
+// the address of something you can assign to
+static char* ll_addr(struct node_t* n) {
   switch (n->type) {
-    case NODE_ADD:
-      instr = "add";
-      break;
-    case NODE_SUB:
-      instr = "sub";
-      break;
-    case NODE_MUL:
-      instr = "mul";
-      break;
-    case NODE_DIV:
-      instr = u ? "divu" : "div";
-      break;
-    case NODE_MOD:
-      instr = u ? "remu" : "rem";
-      break;
-    case NODE_BOR: 
-      instr = "or";
-      break;
-    case NODE_BXOR: 
-      instr = "xor";
-      break;
-    case NODE_BAND: 
-      instr = "and";
-      break;
-    case NODE_SLL: 
-      instr = "sll";
-      break;
-    case NODE_SRA:
-      instr = is_unsigned(n->left->ty) ? "srl" : "sra";
-      break;
-    case NODE_LT: {
-      printf("%s a0, t1, a0\n", u ? "sltu" : "slt");
-      return;
-    }
-    case NODE_GT: {
-      printf("%s a0,a0, t1\n", u ? "sltu" : "slt");
-      return;
-    }
-    case NODE_LE: {
-      printf("%s a0, a0, t1\n", u ? "sltu" : "slt");
-      printf("xori a0, a0, 1\n");
-      return;
-    }
-    case NODE_GE: {
-      printf("%s a0, t1, a0\n", u ? "sltu" : "slt");
-      printf("xori a0, a0, 1\n");
-      return;
-    }
-    case NODE_EQ: {
-      printf("sub a0, t1, a0\n");
-      printf("seqz a0, a0\n");
-      return;
-    }
-    case NODE_NE: {
-      printf("sub a0, t1, a0\n");
-      printf("snez a0, a0\n");
-      return;
+    case NODE_VAR:  return S("%%l%d", -n->offset);
+    case NODE_GVAR: return S("@%.*s", n->glen, n->gname);
+    case NODE_DEREF: return ll_val(n->left, n->left->ty);
+    case NODE_MEMBER: {
+      char* base = ll_addr(n->mbase);
+      if (n->moffset == 0) return base;
+      char* t = ll_new_tmp();
+      out("  %s = getelementptr i8, ptr %s, i64 %d\n", t, base, n->moffset);
+      return t;
     }
     default:
-      fprintf(stderr,"nullc fatal error : wrong instr\n");
+      fprintf(stderr, "nullc fatal error: not an address\n");
       exit(1);
-  
   }
-  
-  printf("%s a0, t1, a0\n",instr);
-  emit_trunc(n->ty);
-  return;
-
 }
-static void emit_stmt_list(struct node_t* s);
 
-static void emit_stmt(struct node_t* s) {
-  if (s->type  == NODE_PRINT) {
-    emit_expr(s->left);
-    printf("li a7, %d\n", is_unsigned(s->left->ty) ? 36 : 1);
-    printf("ecall\n");
-    printf("li a0, 10\n");
-    printf("li a7, 11\n"); // prints new line
-    printf("ecall\n");
+static char* ll_string(const char* s, int len) {
+  if (ll_nstrs == 65536) { fprintf(stderr, "nullc: too many strings\n"); exit(1); }
+  ll_strs[ll_nstrs] = s;
+  ll_strlens[ll_nstrs] = len;
+  return S("@.str.%d", ll_nstrs++);
+}
+
+static void ll_print_string_data(const char* s, int len) {
+  out("c\"");
+  for (int i = 0; i < len; i++) {
+    unsigned char c = (unsigned char)s[i];
+    if (c >= 32 && c < 127 && c != '"' && c != '\\') fputc(c, ll_out);
+    else out("\\%02X", c);
+  }
+  out("\\00\"");
+}
+
+// small integers carry their extension, like clang does (Apple arm64 needs it for C calls)
+static const char* ll_ext(struct type_t* t) {
+  if (t->kind != TY_INT || t->size >= 4) return "";
+  return t->is_signed ? " signext" : " zeroext";
+}
+
+// parameter list for a declare: "ptr, i8 zeroext, ..."
+static const char* ll_decl_params(struct func_t* f) {
+  char b[2048];
+  b[0] = '\0';
+  for (int i = 0; i < f->nparams; i++) {
+    char* piece = S("%s%s%s", i ? ", " : "", lt(f->params[i]), ll_ext(f->params[i]));
+    strncat(b, piece, sizeof(b) - strlen(b) - 1);
+  }
+  if (f->variadic) strncat(b, f->nparams ? ", ..." : "...", sizeof(b) - strlen(b) - 1);
+  return S("%s", b);
+}
+
+static const char* ll_sig(struct func_t* f) {
+  char b[1024];
+  b[0] = '\0';
+  for (int i = 0; i < f->nparams; i++) {
+    strncat(b, i ? ", " : "", sizeof(b) - strlen(b) - 1);
+    strncat(b, lt(f->params[i]), sizeof(b) - strlen(b) - 1);
+  }
+  if (f->variadic) strncat(b, f->nparams ? ", ..." : "...", sizeof(b) - strlen(b) - 1);
+  return S("%s", b);
+}
+
+static char* ll_call(struct node_t* n) {
+  struct func_t* f = n->cfunc;
+  char args[4096];
+  args[0] = '\0';
+  int i = 0;
+  for (struct node_t* a = n->args; a != NULL; a = a->next, i++) {
+    struct type_t* pt;
+    if (i < f->nparams) pt = f->params[i];
+    else if (a->ty->kind == TY_INT && a->ty->size < 4) pt = ty_i32;    // C promotes small ints in '...'
+    else if (a->ty->kind == TY_FLOAT) pt = ty_f64;                     // and floats to double
+    else pt = a->ty;
+    char* v = ll_val(a, pt);
+    char* piece = S("%s%s%s %s", i ? ", " : "", lt(pt), ll_ext(pt), v);
+    strncat(args, piece, sizeof(args) - strlen(args) - 1);
   }
 
-  if (s->type == NODE_ASSIGN) {
-    if (s->left->type == NODE_DEREF) {
-      emit_expr(s->left->left);
-      emit_push();
-      emit_expr(s->right);
-      emit_pop();
-      printf("%s a0, 0(t1)\n",store_ins(s->left->ty));
+  const char* callee = f->variadic ? S("%s %s (%s)", ll_ext(f->ret), lt(f->ret), ll_sig(f)) : S("%s %s", ll_ext(f->ret), lt(f->ret));
+  if (f->ret->kind == TY_VOID) {
+    out("  call %s @%.*s(%s)\n", callee, n->clen, n->cname, args);
+    return NULL;
+  }
+  char* t = ll_new_tmp();
+  out("  %s = call %s @%.*s(%s)\n", t, callee, n->clen, n->cname, args);
+  return t;
+}
+
+static char* ll_logic(struct node_t* n) {
+  int is_and = n->type == NODE_AND;
+  char* a = ll_cond(n->left);
+  char* from = ll_cur;
+  char* rhs = ll_new_label();
+  char* end = ll_new_label();
+  if (is_and) out("  br i1 %s, label %%%s, label %%%s\n", a, rhs, end);
+  else        out("  br i1 %s, label %%%s, label %%%s\n", a, end, rhs);
+  ll_start_block(rhs);
+  char* b = ll_cond(n->right);
+  char* from2 = ll_cur;
+  out("  br label %%%s\n", end);
+  ll_start_block(end);
+  char* t = ll_new_tmp();
+  out("  %s = phi i1 [ %s, %%%s ], [ %s, %%%s ]\n", t, is_and ? "false" : "true", from, b, from2);
+  return ll_bool(t);
+}
+
+static char* ll_cmp(struct node_t* n) {
+  struct node_t* l = n->left;
+  struct node_t* r = n->right;
+  struct type_t* ot;
+  if (l->ty->kind == TY_FLOAT || r->ty->kind == TY_FLOAT) {
+    if (is_float_ty(l->ty) && !is_anylit(l)) ot = l->ty;
+    else if (is_float_ty(r->ty) && !is_anylit(r)) ot = r->ty;
+    else ot = ty_f64;
+    char* fa = ll_val(l, ot);
+    char* fb = ll_val(r, ot);
+    const char* fp = "oeq";
+    switch (n->type) {
+      case NODE_EQ: fp = "oeq"; break;
+      case NODE_NE: fp = "une"; break;
+      case NODE_LT: fp = "olt"; break;
+      case NODE_LE: fp = "ole"; break;
+      case NODE_GT: fp = "ogt"; break;
+      case NODE_GE: fp = "oge"; break;
+      default: break;
+    }
+    char* fc = ll_new_tmp();
+    out("  %s = fcmp %s %s %s, %s\n", fc, fp, lt(ot), fa, fb);
+    return ll_bool(fc);
+  }
+  if (l->ty->kind == TY_PTR) ot = l->ty;
+  else if (r->ty->kind == TY_PTR) ot = r->ty;
+  else if (is_lit(l) && !is_lit(r)) ot = r->ty;
+  else ot = l->ty;
+
+  char* a = ll_val(l, ot);
+  char* b = ll_val(r, ot);
+  int sg = ot->kind == TY_INT && ot->is_signed;
+  const char* pred = "eq";
+  switch (n->type) {
+    case NODE_EQ: pred = "eq"; break;
+    case NODE_NE: pred = "ne"; break;
+    case NODE_LT: pred = sg ? "slt" : "ult"; break;
+    case NODE_LE: pred = sg ? "sle" : "ule"; break;
+    case NODE_GT: pred = sg ? "sgt" : "ugt"; break;
+    case NODE_GE: pred = sg ? "sge" : "uge"; break;
+    default: break;
+  }
+  char* c = ll_new_tmp();
+  out("  %s = icmp %s %s %s, %s\n", c, pred, lt(ot), a, b);
+  return ll_bool(c);
+}
+
+static char* ll_expr(struct node_t* n) {
+  switch (n->type) {
+    case NODE_NUM:
+      return ll_const(n->num_val, n->ty);
+
+    case NODE_FNUM:
+      return ll_fconst(n->fnum, n->ty);
+
+    case NODE_STR:
+      return ll_string(n->str, n->slen);
+
+    case NODE_VAR:
+    case NODE_GVAR:
+    case NODE_DEREF:
+    case NODE_MEMBER: {
+      char* addr = ll_addr(n);
+      char* t = ll_new_tmp();
+      out("  %s = load %s, ptr %s\n", t, lt(n->ty), addr);
+      return t;
+    }
+
+    case NODE_ADDR:
+      return ll_addr(n->left);
+
+    case NODE_CAST:
+      return ll_val(n->left, n->ty);
+
+    case NODE_NEG: {
+      char* v = ll_val(n->left, n->ty);
+      char* t = ll_new_tmp();
+      if (n->ty->kind == TY_FLOAT) out("  %s = fneg %s %s\n", t, lt(n->ty), v);
+      else out("  %s = sub %s 0, %s\n", t, lt(n->ty), v);
+      return t;
+    }
+
+    case NODE_BNOT: {
+      char* v = ll_val(n->left, n->ty);
+      char* t = ll_new_tmp();
+      out("  %s = xor %s %s, -1\n", t, lt(n->ty), v);
+      return t;
+    }
+
+    case NODE_NOT: {
+      char* c = ll_cond(n->left);
+      char* t = ll_new_tmp();
+      out("  %s = xor i1 %s, true\n", t, c);
+      return ll_bool(t);
+    }
+
+    case NODE_AND:
+    case NODE_OR:
+      return ll_logic(n);
+
+    case NODE_EQ: case NODE_NE: case NODE_LT: case NODE_LE: case NODE_GT: case NODE_GE:
+      return ll_cmp(n);
+
+    case NODE_CALL:
+      return ll_call(n);
+
+    default:
+      break;
+  }
+
+  struct node_t* l = n->left;
+  struct node_t* r = n->right;
+
+  // pointer + index, pointer - index (the parser already multiplied the index by the element size)
+  if ((n->type == NODE_ADD || n->type == NODE_SUB) && l->ty->kind == TY_PTR && r->ty->kind != TY_PTR) {
+    char* base = ll_val(l, l->ty);
+    char* off = ll_val(r, ty_i64);
+    if (n->type == NODE_SUB) {
+      char* neg = ll_new_tmp();
+      out("  %s = sub i64 0, %s\n", neg, off);
+      off = neg;
+    }
+    char* t = ll_new_tmp();
+    out("  %s = getelementptr i8, ptr %s, i64 %s\n", t, base, off);
+    return t;
+  }
+
+  // pointer - pointer, in bytes
+  if (n->type == NODE_SUB && l->ty->kind == TY_PTR && r->ty->kind == TY_PTR) {
+    char* a = ll_new_tmp();
+    char* b = ll_new_tmp();
+    char* d = ll_new_tmp();
+    out("  %s = ptrtoint ptr %s to i64\n", a, ll_val(l, l->ty));
+    out("  %s = ptrtoint ptr %s to i64\n", b, ll_val(r, r->ty));
+    out("  %s = sub i64 %s, %s\n", d, a, b);
+    return d;
+  }
+
+  struct type_t* ty = n->ty;
+  char* a = ll_val(l, ty);
+  char* b = ll_val(r, ty);
+  int sg = ty->is_signed;
+  const char* op;
+  if (ty->kind == TY_FLOAT) {
+    switch (n->type) {
+      case NODE_ADD: op = "fadd"; break;
+      case NODE_SUB: op = "fsub"; break;
+      case NODE_MUL: op = "fmul"; break;
+      case NODE_DIV: op = "fdiv"; break;
+      case NODE_MOD: op = "frem"; break;
+      default:
+        fprintf(stderr, "nullc fatal error: bad float op %d\n", n->type);
+        exit(1);
+    }
+    char* ft = ll_new_tmp();
+    out("  %s = %s %s %s, %s\n", ft, op, lt(ty), a, b);
+    return ft;
+  }
+  switch (n->type) {
+    case NODE_ADD:  op = "add"; break;
+    case NODE_SUB:  op = "sub"; break;
+    case NODE_MUL:  op = "mul"; break;
+    case NODE_DIV:  op = sg ? "sdiv" : "udiv"; break;
+    case NODE_MOD:  op = sg ? "srem" : "urem"; break;
+    case NODE_BAND: op = "and"; break;
+    case NODE_BOR:  op = "or"; break;
+    case NODE_BXOR: op = "xor"; break;
+    case NODE_SLL:  op = "shl"; break;
+    case NODE_SRA:  op = sg ? "ashr" : "lshr"; break;
+    default:
+      fprintf(stderr, "nullc fatal error: llvm cannot emit node %d\n", n->type);
+      exit(1);
+  }
+  char* t = ll_new_tmp();
+  out("  %s = %s %s %s, %s\n", t, op, lt(ty), a, b);
+  return t;
+}
+
+static void ll_stmt(struct node_t* s);
+
+static void ll_stmt_list(struct node_t* s) {
+  for (; s != NULL; s = s->next) ll_stmt(s);
+}
+
+static void ll_print(struct node_t* e) {
+  struct type_t* t = e->ty;
+  if (t->kind == TY_FLOAT) {
+    out("  call i32 (ptr, ...) @printf(ptr @.fmt_g, double %s)\n", ll_val(e, ty_f64));
+    return;
+  }
+  if (t->kind == TY_PTR && t->base->kind == TY_INT && t->base->size == 1) {
+    out("  call i32 (ptr, ...) @printf(ptr @.fmt_s, ptr %s)\n", ll_val(e, t));
+  } else if (t->kind == TY_PTR) {
+    char* w = ll_new_tmp();
+    out("  %s = ptrtoint ptr %s to i64\n", w, ll_val(e, t));
+    out("  call i32 (ptr, ...) @printf(ptr @.fmt_llu, i64 %s)\n", w);
+  } else if (t->size == 8) {
+    out("  call i32 (ptr, ...) @printf(ptr @.fmt_%s, i64 %s)\n", t->is_signed ? "lld" : "llu", ll_val(e, t));
+  } else if (t->size == 4 && !t->is_signed) {
+    out("  call i32 (ptr, ...) @printf(ptr @.fmt_u, i32 %s)\n", ll_val(e, t));
+  } else {
+    out("  call i32 (ptr, ...) @printf(ptr @.fmt_d, i32 %s)\n", ll_conv(ll_val(e, t), t, ty_i32));
+  }
+}
+
+static void ll_assign(struct node_t* s) {
+  struct node_t* target = s->left;
+  struct type_t* t = target->ty;
+  char* addr = ll_addr(target);
+
+  if (is_aggregate(t)) {
+    if (s->right == NULL) {
+      out("  call void @llvm.memset.p0.i64(ptr %s, i8 0, i64 %d, i1 false)\n", addr, t->size);
+    } else {
+      char* src = ll_addr(s->right);
+      out("  call void @llvm.memcpy.p0.p0.i64(ptr %s, ptr %s, i64 %d, i1 false)\n", addr, src, t->size);
+    }
+    return;
+  }
+
+  char* v = s->right ? ll_val(s->right, t) : ll_const(0, t);
+  out("  store %s %s, ptr %s\n", lt(t), v, addr);
+}
+
+static void ll_loop_push(char* brk, char* cont) {
+  if (ll_nloops == 256) { fprintf(stderr, "nullc: loops nested too deep\n"); exit(1); }
+  ll_break_to[ll_nloops] = brk;
+  ll_continue_to[ll_nloops] = cont;
+  ll_nloops++;
+}
+
+static void ll_stmt(struct node_t* s) {
+  if (ll_term) ll_start_block(ll_new_label());
+
+  switch (s->type) {
+    case NODE_PRINT:
+      ll_print(s->left);
+      return;
+
+    case NODE_ASSIGN:
+      ll_assign(s);
+      return;
+
+    case NODE_CALL:
+      ll_call(s);
+      return;
+
+    case NODE_BLOCK:
+      ll_stmt_list(s->left);
+      return;
+
+    case NODE_IF: {
+      char* c = ll_cond(s->cond);
+      char* then = ll_new_label();
+      char* els = ll_new_label();
+      char* end = ll_new_label();
+      out("  br i1 %s, label %%%s, label %%%s\n", c, then, els);
+      ll_start_block(then);
+      ll_stmt(s->then);
+      if (!ll_term) out("  br label %%%s\n", end);
+      ll_start_block(els);
+      if (s->els) ll_stmt(s->els);
+      if (!ll_term) out("  br label %%%s\n", end);
+      ll_start_block(end);
       return;
     }
-    emit_expr(s->right);                         
-    if (s->left->type == NODE_GVAR) {
-      printf("la t0, %.*s\n", s->left->glen, s->left->gname);
-      printf("%s a0, 0(t0)\n",store_ins(s->left->ty));
+
+    case NODE_WHL: {
+      char* cond = ll_new_label();
+      char* body = ll_new_label();
+      char* end = ll_new_label();
+      out("  br label %%%s\n", cond);
+      ll_start_block(cond);
+      char* c = ll_cond(s->wcond);
+      out("  br i1 %s, label %%%s, label %%%s\n", c, body, end);
+      ll_start_block(body);
+      ll_loop_push(end, cond);
+      ll_stmt(s->stmts);
+      ll_nloops--;
+      if (!ll_term) out("  br label %%%s\n", cond);
+      ll_start_block(end);
+      return;
+    }
+
+    case NODE_FOR: {
+      if (s->finit) ll_stmt(s->finit);
+      char* cond = ll_new_label();
+      char* body = ll_new_label();
+      char* step = ll_new_label();
+      char* end = ll_new_label();
+      out("  br label %%%s\n", cond);
+      ll_start_block(cond);
+      if (s->fcond) {
+        char* c = ll_cond(s->fcond);
+        out("  br i1 %s, label %%%s, label %%%s\n", c, body, end);
+      } else {
+        out("  br label %%%s\n", body);
+      }
+      ll_start_block(body);
+      ll_loop_push(end, step);
+      ll_stmt(s->fbody);
+      ll_nloops--;
+      if (!ll_term) out("  br label %%%s\n", step);
+      ll_start_block(step);
+      if (s->fstep) ll_stmt(s->fstep);
+      if (!ll_term) out("  br label %%%s\n", cond);
+      ll_start_block(end);
+      return;
+    }
+
+    case NODE_BREAK:
+      out("  br label %%%s\n", ll_break_to[ll_nloops - 1]);
+      ll_term = 1;
+      return;
+
+    case NODE_CONTINUE:
+      out("  br label %%%s\n", ll_continue_to[ll_nloops - 1]);
+      ll_term = 1;
+      return;
+
+    case NODE_RET: {
+      if (!s->left) {
+        out("  ret void\n");
+      } else {
+        char* v = ll_val(s->left, ll_ret);
+        out("  ret %s %s\n", lt(ll_ret), v);
+      }
+      ll_term = 1;
+      return;
+    }
+
+    default:
+      fprintf(stderr, "nullc fatal error: llvm cannot emit statement %d\n", s->type);
+      exit(1);
+  }
+}
+
+static void ll_func(struct node_t* f) {
+  ll_ret = f->fret;
+  ll_tmp = 0;
+  ll_nloops = 0;
+
+  char params[1024];
+  params[0] = '\0';
+  for (int i = 0; i < f->nparam; i++) {
+    char* piece = S("%s%s%s %%a%d", i ? ", " : "", lt(f->lvars[i].ty), ll_ext(f->lvars[i].ty), i);
+    strncat(params, piece, sizeof(params) - strlen(params) - 1);
+  }
+
+  out("define%s %s @%.*s(%s) {\n", ll_ext(ll_ret), lt(ll_ret), f->flen, f->fname, params);
+  ll_cur = "entry";
+  ll_term = 0;
+  out("entry:\n");
+
+  for (int i = 0; i < f->nlocal; i++) {
+    struct type_t* t = f->lvars[i].ty;
+    out("  %%l%d = alloca %s, align %d\n", -f->lvars[i].offset, lt(t), t->align);
+  }
+  for (int i = 0; i < f->nparam; i++) {
+    out("  store %s %%a%d, ptr %%l%d\n", lt(f->lvars[i].ty), i, -f->lvars[i].offset);
+  }
+
+  ll_stmt(f->funblock);
+
+  if (!ll_term) {
+    if (ll_ret->kind == TY_VOID) out("  ret void\n");
+    else out("  ret %s %s\n", lt(ll_ret), ll_const(0, ll_ret));
+  }
+  out("}\n\n");
+}
+
+static void ll_program(struct parser_t* p, struct node_t* tree) {
+  ll_p = p;
+  out("; nullC llvm\n\n");
+
+  for (int i = 0; i < p->nglobals; i++) {
+    struct var_t* g = &p->globals[i];
+    if (g->is_extern) {
+      // two names can point at one C variable; declare each symbol once
+      const char* sym = g->sym ? g->sym : g->name;
+      int seen = 0;
+      for (int j = 0; j < i; j++) {
+        struct var_t* h = &p->globals[j];
+        if (h->is_extern && strcmp(h->sym ? h->sym : h->name, sym) == 0) seen = 1;
+      }
+      if (!seen) out("@%s = external global %s\n", sym, lt(g->ty));
+    } else if (is_aggregate(g->ty)) {
+      out("@%.*s = global %s zeroinitializer, align %d\n", g->len, g->name, lt(g->ty), g->ty->align);
+    } else if (g->ty->kind == TY_FLOAT) {
+      out("@%.*s = global %s %s\n", g->len, g->name, lt(g->ty), ll_fconst(g->finit, g->ty));
+    } else if (g->init_str) {
+      out("@%.*s = global ptr %s\n", g->len, g->name, ll_string(g->init_str, g->init_strlen));
     } else {
-      printf("%s a0, %d(s0)\n", store_ins(s->left->ty),s->left->offset);
+      out("@%.*s = global %s %s\n", g->len, g->name, lt(g->ty), ll_const(g->init, g->ty));
     }
   }
 
-  if (s->type == NODE_CALL) {
-    emit_expr(s);
+  out("@.fmt_d = private unnamed_addr constant [4 x i8] c\"%%d\\0A\\00\"\n");
+  out("@.fmt_u = private unnamed_addr constant [4 x i8] c\"%%u\\0A\\00\"\n");
+  out("@.fmt_lld = private unnamed_addr constant [6 x i8] c\"%%lld\\0A\\00\"\n");
+  out("@.fmt_llu = private unnamed_addr constant [6 x i8] c\"%%llu\\0A\\00\"\n");
+  out("@.fmt_g = private unnamed_addr constant [4 x i8] c\"%%g\\0A\\00\"\n");
+  out("@.fmt_s = private unnamed_addr constant [4 x i8] c\"%%s\\0A\\00\"\n");
+  out("declare void @llvm.memset.p0.i64(ptr, i8, i64, i1)\n");
+  out("declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\n");
+
+  int have_printf = 0;
+  for (int i = 0; i < p->nfuncs; i++) {
+    struct func_t* f = &p->funcs[i];
+    if (name_eq(f->name, f->len, "printf", 6)) have_printf = 1;
+    int is_printf = name_eq(f->name, f->len, "printf", 6);
+    if (!f->defined && (f->used || is_printf)) out("declare%s %s @%.*s(%s)\n", ll_ext(f->ret), lt(f->ret), f->len, f->name, ll_decl_params(f));
   }
+  if (!have_printf) out("declare i32 @printf(ptr, ...)\n");
+  out("\n");
 
+  for (struct node_t* f = tree; f != NULL; f = f->next) ll_func(f);
 
-
-  if (s->type == NODE_BLOCK) {
-    emit_stmt_list(s->left);
+  for (int i = 0; i < ll_nstrs; i++) {
+    out("@.str.%d = private unnamed_addr constant [%d x i8] ", i, ll_strlens[i] + 1);
+    ll_print_string_data(ll_strs[i], ll_strlens[i]);
+    out("\n");
   }
-
-  if (s->type == NODE_IF) {
-    int id = label_count++;
-    emit_expr(s->cond);
-    printf("beqz a0, else_%d\n",id);
-    emit_stmt(s->then);
-    printf("j endif_%d\n",id);
-    printf("else_%d:\n",id);
-    if (s->els) {
-      emit_stmt(s->els);
-    }
-    printf("endif_%d:\n",id);
-  }
-
-  if (s->type == NODE_RET) {
-    emit_expr(s->left);
-    printf("j ret_%.*s\n",cur_flen,cur_fname);
-  }
-
-  if (s->type == NODE_WHL) {
-    
-    int id = label_count++;
-    printf("while_%d:\n",id);
-    emit_expr(s->cond);
-    printf("beqz a0, endwhile_%d\n",id);
-    emit_stmt(s->stmts);
-    printf("j while_%d\n",id);
-    printf("endwhile_%d:\n",id);
-  }
-
-}
-
-static void emit_stmt_list(struct node_t* s) {
-  for ( ; s != NULL ; s = s->next) emit_stmt(s);
-}
-
-static void emit_func(struct node_t* s) {
-  cur_fname = s->fname;
-  cur_flen  = s->flen;
-  int frame = (8 + 4 * s->nlocal + 15) / 16 * 16; // kinda weird shit
-
-  printf("%.*s:\n",s->flen, s->fname);
-
-
-  printf("addi sp, sp, %d\n", -frame);
-  printf("sw ra, %d(sp)\n", frame - 4);
-  printf("sw s0, %d(sp)\n", frame - 8);
-  printf("addi s0, sp, %d\n", frame);
-
-
-  for (int i = 0; i < s->nparam ; i++) {
-    printf("sw a%d, %d(s0)\n",i,-12 - 4 * i);
-  }
-
-
-  emit_stmt(s->funblock);
-
-  printf("ret_%.*s:\n", s->flen, s->fname);
-  printf("lw ra, -4(s0)\n");
-  printf("lw t0, -8(s0)\n");
-  printf("mv sp, s0\n");
-  printf("mv s0, t0\n");
-  printf("ret\n");
-
 }
 
 // main driver
 
 char* read_file(const char* path) {
   FILE* f = fopen(path,"rb");
-  if (!f) {
-    perror(path);
-    exit(1);
-  }
+  if (!f) return NULL;
 
   fseek(f,0,SEEK_END);
   int size = ftell(f);
@@ -2129,41 +4383,195 @@ char* read_file(const char* path) {
   fclose(f);
 
   return buf;
-
-
 }
 
 
-int main(int argc, char** argv) {
+static void usage(void) {
+  fprintf(stderr,
+    "usage:\n"
+    "  nullc file.nc -o prog      compile to a program\n"
+    "  nullc file.nc              compile to a program named after the file\n"
+    "  nullc run file.nc [args]   compile and run it right away\n"
+    "  nullc -emit-llvm file.nc   print the LLVM IR instead\n"
+    "  nullc -check file.nc       only check for errors\n"
+    "options:\n"
+    "  -O0 -O1 -O2 -O3            optimization level (default -O2)\n"
+    "  -lNAME -LDIR               link a C library, e.g. -lm or -lSDL2\n"
+    "  -keep-ll                   keep the generated .ll file next to the program\n");
+}
 
-  if (argc != 2) {
-    fprintf(stderr, "usage: nullc \"<expression>\"\n");
+// the folder nullc itself lives in, so it can find lib/std.nc after being installed
+static const char* find_exe_dir(const char* argv0) {
+  static char buf[4096];
+  buf[0] = '\0';
+#if defined(_WIN32)
+  GetModuleFileNameA(NULL, buf, sizeof buf);
+#elif defined(__APPLE__)
+  extern int _NSGetExecutablePath(char* buf, unsigned int* size);
+  unsigned int size = sizeof buf;
+  if (_NSGetExecutablePath(buf, &size) != 0) buf[0] = '\0';
+#elif defined(__linux__)
+  long n = readlink("/proc/self/exe", buf, sizeof buf - 1);
+  buf[n > 0 ? n : 0] = '\0';
+#endif
+  if (!buf[0]) snprintf(buf, sizeof buf, "%s", argv0);
+  int slash = last_slash(buf);
+  if (slash < 0) return ".";
+  buf[slash] = '\0';
+  return buf;
+}
+
+// run a command line; Windows' cmd.exe needs the whole line wrapped in one more pair of quotes
+static int run_command(const char* cmd) {
+#ifdef _WIN32
+  char* w = malloc(strlen(cmd) + 3);
+  sprintf(w, "\"%s\"", cmd);
+  int rc = system(w);
+  free(w);
+  return rc;
+#else
+  return system(cmd);
+#endif
+}
+
+// wrap an argument in quotes for the shell
+static void append_arg(char* cmd, size_t cap, const char* arg) {
+  size_t n = strlen(cmd);
+#ifdef _WIN32
+  snprintf(cmd + n, cap - n, " \"%s\"", arg);
+#else
+  if (n + 4 >= cap) return;
+  cmd[n++] = ' ';
+  cmd[n++] = '\'';
+  for (const char* c = arg; *c && n + 5 < cap; c++) {
+    if (*c == '\'') { memcpy(cmd + n, "'\\''", 4); n += 4; }
+    else cmd[n++] = *c;
+  }
+  cmd[n++] = '\'';
+  cmd[n] = '\0';
+#endif
+}
+
+int main(int argc, char** argv) {
+  const char* input = NULL;
+  const char* output = NULL;
+  const char* opt = "-O2";
+  const char* libs[64];
+  int nlibs = 0;
+  int emit_llvm = 0, run = 0, keep_ll = 0, check = 0;
+  int run_argc = 0;
+  char** run_argv = NULL;
+
+  for (int i = 1; i < argc; i++) {
+    const char* a = argv[i];
+    if (i == 1 && strcmp(a, "run") == 0) { run = 1; continue; }
+    if (run && input) { run_argc = argc - i; run_argv = argv + i; break; }
+    if (strcmp(a, "-o") == 0 && i + 1 < argc) { output = argv[++i]; continue; }
+    if (strcmp(a, "-emit-llvm") == 0) { emit_llvm = 1; continue; }
+    if (strcmp(a, "-check") == 0) { check = 1; continue; }
+    if (strcmp(a, "-keep-ll") == 0) { keep_ll = 1; continue; }
+    if (a[0] == '-' && a[1] == 'O' && a[2] && !a[3]) { opt = a; continue; }
+    if ((a[0] == '-' && (a[1] == 'l' || a[1] == 'L')) && nlibs < 64) { libs[nlibs++] = a; continue; }
+    if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(); return 0; }
+    if (a[0] == '-') { fprintf(stderr, "nullc: unknown option '%s'\n", a); usage(); return 1; }
+    if (input) { fprintf(stderr, "nullc: only one input file (use import for more)\n"); return 1; }
+    input = a;
+  }
+
+  if (!input) { usage(); return 1; }
+
+  exe_dir = find_exe_dir(argv[0]);
+
+  static struct parser_t p;
+  p.cur_ret = ty_int;
+  p.imports[p.nimports++] = input;
+  char* src = read_file(input);
+  if (!src) {
+    fprintf(stderr, "nullc: cannot open '%s'\n", input);
+    return 1;
+  }
+  parse_file(&p, input, src);
+  check_undefined(&p);
+  if (check) return 0;
+  if (!emit_llvm) {
+    struct func_t* m = find_func(&p, "main", 4);
+    if (!m || !m->defined) {
+      fprintf(stderr, "%s: error: no 'main' function\n  help: every program starts at: int main() { ... }\n", input);
+      return 1;
+    }
+  }
+
+  // -emit-llvm: just the IR, to stdout or to -o
+  if (emit_llvm) {
+    ll_out = output ? fopen(output, "wb") : stdout;
+    if (!ll_out) { fprintf(stderr, "nullc: cannot write '%s'\n", output); return 1; }
+    ll_program(&p, p.prog_head);
+    if (output) fclose(ll_out);
+    return 0;
+  }
+
+  // the program's name: -o, or the input without ".nc"
+  char exe[4096];
+  if (run) {
+#ifdef _WIN32
+    snprintf(exe, sizeof exe, "nullc_run_tmp.exe");
+#else
+    snprintf(exe, sizeof exe, "/tmp/nullc_run_%d", (int)getpid());
+#endif
+  } else if (output) {
+    snprintf(exe, sizeof exe, "%s", output);
+  } else {
+    snprintf(exe, sizeof exe, "%s", input);
+    size_t n = strlen(exe);
+    if (n > 3 && strcmp(exe + n - 3, ".nc") == 0) exe[n - 3] = '\0';
+    else snprintf(exe, sizeof exe, "a.out");
+#ifdef _WIN32
+    strncat(exe, ".exe", sizeof exe - strlen(exe) - 1);
+#endif
+  }
+
+  char llpath[4200];
+  snprintf(llpath, sizeof llpath, "%s.ll", exe);
+  ll_out = fopen(llpath, "wb");
+  if (!ll_out) { fprintf(stderr, "nullc: cannot write '%s'\n", llpath); return 1; }
+  ll_program(&p, p.prog_head);
+  fclose(ll_out);
+
+  // clang turns the IR into a program and links the C library
+  const char* cc = getenv("NULLC_CC");
+  char cmd[16384];
+  snprintf(cmd, sizeof cmd, "%s", cc ? cc : "clang");
+  append_arg(cmd, sizeof cmd, opt);
+  append_arg(cmd, sizeof cmd, "-Wno-override-module");
+  append_arg(cmd, sizeof cmd, llpath);
+  append_arg(cmd, sizeof cmd, "-o");
+  append_arg(cmd, sizeof cmd, exe);
+  for (int i = 0; i < nlibs; i++) append_arg(cmd, sizeof cmd, libs[i]);
+#ifdef __linux__
+  append_arg(cmd, sizeof cmd, "-lm");
+#endif
+#if defined(_WIN32) && !defined(__MINGW32__)
+  append_arg(cmd, sizeof cmd, "-llegacy_stdio_definitions");   // printf & co. live here with Microsoft's C library
+#endif
+
+  int rc = run_command(cmd);
+  if (!keep_ll) remove(llpath);
+  if (rc != 0) {
+    fprintf(stderr, "nullc: clang failed (is clang installed? set NULLC_CC to use another one)\n");
     return 1;
   }
 
-  struct parser_t p;
-  p.lx.src = read_file(argv[1]);
-  p.lx.curr_pos = 0;
-  p.nvars = 0;
-  p.nglobals = 0;
-  p.nfuncs = 0;
-  p.cur_ret = ty_int;
-  advance(&p);  // to load the first token
+  if (!run) return 0;
 
-  struct node_t* tree = parse_program(&p); //ast
-  if (p.curr.type != TOK_EOF) {
-    fprintf(stderr, "parse error: expected end of input\n");
-    exit(1);
-  }
-  //print_tree(tree);
-
-  emit_init(&p);
-  for (struct node_t* s = tree; s != NULL; s = s->next) {
-    emit_func(s);
-  }
-  
-  printf("\n");
-
-
-  return 0;
+  char rcmd[16384];
+  snprintf(rcmd, sizeof rcmd, "%s", "");
+  append_arg(rcmd, sizeof rcmd, exe);
+  for (int i = 0; i < run_argc; i++) append_arg(rcmd, sizeof rcmd, run_argv[i]);
+  int status = run_command(rcmd + 1);
+  remove(exe);
+#ifdef _WIN32
+  return status;
+#else
+  return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+#endif
 }
