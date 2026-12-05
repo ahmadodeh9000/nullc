@@ -1,0 +1,81 @@
+{
+  "name": "nullc",
+  "displayName": "nullC",
+  "description": "nullC language support: highlighting, live compiler errors, snippets, and one-click run",
+  "version": "0.2.1",
+  "publisher": "ahmadodeh9000",
+  "license": "MIT",
+  "icon": "images/icon.png",
+  "repository": { "type": "git", "url": "https://github.com/ahmadodeh9000/nullc" },
+  "homepage": "https://github.com/ahmadodeh9000/nullc",
+  "bugs": { "url": "https://github.com/ahmadodeh9000/nullc/issues" },
+  "keywords": ["nullc", "nullC", "compiler", "systems programming", "c"],
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Linters", "Snippets"],
+  "main": "./extension.js",
+  "activationEvents": ["onLanguage:nullc"],
+  "contributes": {
+    "languages": [
+      {
+        "id": "nullc",
+        "aliases": ["nullC", "nullc"],
+        "extensions": [".nc"],
+        "configuration": "./language-configuration.json",
+        "icon": { "light": "./images/file.png", "dark": "./images/file.png" }
+      }
+    ],
+    "grammars": [
+      { "language": "nullc", "scopeName": "source.nullc", "path": "./syntaxes/nullc.tmLanguage.json" }
+    ],
+    "snippets": [
+      { "language": "nullc", "path": "./snippets/nullc.json" }
+    ],
+    "commands": [
+      { "command": "nullc.run",   "title": "Run File",                "category": "nullC", "icon": "$(play)" },
+      { "command": "nullc.build", "title": "Build Executable",        "category": "nullC", "icon": "$(tools)" },
+      { "command": "nullc.check", "title": "Check File for Errors",   "category": "nullC" }
+    ],
+    "menus": {
+      "editor/title/run": [
+        { "command": "nullc.run", "when": "editorLangId == nullc", "group": "navigation@0" }
+      ],
+      "editor/title": [
+        { "command": "nullc.build", "when": "editorLangId == nullc", "group": "navigation@1" }
+      ],
+      "commandPalette": [
+        { "command": "nullc.run",   "when": "editorLangId == nullc" },
+        { "command": "nullc.build", "when": "editorLangId == nullc" },
+        { "command": "nullc.check", "when": "editorLangId == nullc" }
+      ]
+    },
+    "keybindings": [
+      { "command": "nullc.run",   "key": "ctrl+alt+r", "mac": "cmd+alt+r", "when": "editorLangId == nullc" },
+      { "command": "nullc.build", "key": "ctrl+alt+b", "mac": "cmd+alt+b", "when": "editorLangId == nullc" }
+    ],
+    "configuration": {
+      "title": "nullC",
+      "properties": {
+        "nullc.path": {
+          "type": "string",
+          "default": "nullc",
+          "description": "The nullc compiler to run. Use a full path if nullc is not on your PATH."
+        },
+        "nullc.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show compiler errors whenever a .nc file is opened or saved."
+        },
+        "nullc.checkWhileTyping": {
+          "type": "boolean",
+          "default": true,
+          "description": "Also check unsaved changes a moment after you stop typing."
+        },
+        "nullc.runArgs": {
+          "type": "string",
+          "default": "",
+          "description": "Arguments passed to your program by 'nullC: Run File'."
+        }
+      }
+    }
+  }
+}

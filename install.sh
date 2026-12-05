@@ -70,7 +70,39 @@ cp "$SRC"/lib/*.nc "$LIB/"
 rm -f "$SRC/nullc.bin"
 say "installed $BIN/nullc"
 
-# 4. put it on PATH
+# 4. editor support: install the nullC extension into every VS Code-style editor found
+#    (skip with NULLC_NO_EDITOR=1)
+if [ -z "${NULLC_NO_EDITOR:-}" ]; then
+  EDITORS=""
+  for ed in code codium cursor windsurf; do
+    command -v "$ed" >/dev/null 2>&1 && EDITORS="$EDITORS $ed"
+  done
+  # macOS: VS Code is often installed without the 'code' command on PATH
+  MACCODE="/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
+  if [ -x "$MACCODE" ] && ! command -v code >/dev/null 2>&1; then EDITORS="$EDITORS MACCODE"; fi
+
+  if [ -n "$EDITORS" ]; then
+    if [ -f "$SRC/editors/nullc.vsix" ]; then
+      VSIX="$SRC/editors/nullc.vsix"
+    else
+      VSIX="$(mktemp -d)/nullc.vsix"
+      if command -v curl >/dev/null 2>&1; then curl -fsSL "$REPO/editors/nullc.vsix" -o "$VSIX" || VSIX=""
+      else wget -qO "$VSIX" "$REPO/editors/nullc.vsix" || VSIX=""
+      fi
+    fi
+    if [ -n "$VSIX" ]; then
+      for ed in $EDITORS; do
+        if [ "$ed" = "MACCODE" ]; then cmd="$MACCODE"; name="VS Code"; else cmd="$ed"; name="$ed"; fi
+        if "$cmd" --install-extension "$VSIX" --force >/dev/null 2>&1; then
+          say "installed the nullC extension for $name"
+        fi
+      done
+      [ "$VSIX" != "$SRC/editors/nullc.vsix" ] && rm -rf "$(dirname "$VSIX")"
+    fi
+  fi
+fi
+
+# 5. put it on PATH
 case ":$PATH:" in
   *":$BIN:"*) say "done! try:  nullc run hello.nc" ;;
   *)

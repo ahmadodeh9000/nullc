@@ -40,6 +40,23 @@ irm https://raw.githubusercontent.com/ahmadodeh9000/nullc/master/install.ps1 | i
 
 The installer also gets clang if you don't have it. Open a new terminal when it finishes.
 
+## Editor support
+
+If you use **VS Code, Cursor, VSCodium or Windsurf**, the installer also adds the nullC extension. You get:
+
+- syntax highlighting
+- errors underlined as you type, with the compiler's hint
+- a ▶ button to run the file (`Cmd/Ctrl+Alt+R`)
+- snippets: type `main`, `fn`, `for` or `struct` and press Tab
+
+Already have nullC? Run the installer again to get the extension. Or install it by hand: download [`editors/nullc.vsix`](editors/nullc.vsix), then in your editor open **Extensions → ⋯ → Install from VSIX…**
+
+To install nullC without the extension, add `NULLC_NO_EDITOR=1`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ahmadodeh9000/nullc/master/install.sh | NULLC_NO_EDITOR=1 sh
+```
+
 ## Use
 
 ```bash

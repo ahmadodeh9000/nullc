@@ -44,6 +44,7 @@ if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
         Fail 'clang is missing, and winget is not available to install it. Install LLVM-MinGW from https://github.com/mstorsjo/llvm-mingw/releases and run this again.'
     }
     Say 'clang is missing, installing LLVM-MinGW with winget...'
+    Say 'this is a big one-time download (a few minutes); nullC itself takes seconds after this'
     winget install --id MartinStorsjo.LLVM-MinGW.UCRT -e --accept-source-agreements --accept-package-agreements
     Refresh-Path
     if (-not (Get-Command clang -ErrorAction SilentlyContinue)) {
@@ -73,6 +74,27 @@ Copy-Item (Join-Path $Src 'lib\*.nc') (Join-Path $Dest 'lib') -Force
 if ($Temp) { Remove-Item -Recurse -Force $Temp }
 Say "installed $Dest\nullc.exe"
 
-# 4. put it on PATH
+# 4. editor support: install the nullC extension into every VS Code-style editor found
+#    (skip with $env:NULLC_NO_EDITOR = 1)
+if (-not $env:NULLC_NO_EDITOR) {
+    $editors = @('code', 'codium', 'cursor', 'windsurf') | Where-Object { Get-Command $_ -ErrorAction SilentlyContinue }
+    if ($editors) {
+        $local = if ($Temp) { $null } else { Join-Path $Src 'editors\nullc.vsix' }
+        if ($local -and (Test-Path $local)) {
+            $vsix = $local
+        } else {
+            $vsix = Join-Path ([IO.Path]::GetTempPath()) 'nullc.vsix'
+            try { Invoke-WebRequest "$Repo/editors/nullc.vsix" -OutFile $vsix -UseBasicParsing } catch { $vsix = $null }
+        }
+        if ($vsix) {
+            foreach ($ed in $editors) {
+                & $ed --install-extension $vsix --force *> $null
+                if ($LASTEXITCODE -eq 0) { Say "installed the nullC extension for $ed" }
+            }
+        }
+    }
+}
+
+# 5. put it on PATH
 Add-UserPath $Dest
 Say 'done! open a new terminal, then try:  nullc run hello.nc'
