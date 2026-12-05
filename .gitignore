@@ -10,11 +10,6 @@ nullc.exe
 *.exe
 a.out
 
-# scratch test programs
-t
-t.nc
-iris
-iris.nc
 
 # editor / OS junk
 .DS_Store
