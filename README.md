@@ -1,3 +1,4 @@
+<p align="center"><img src="docs/logo.png" width="160" alt="nullC logo"></p>
 # nullC
 
 A small, fast language that looks like C but catches more of your mistakes.
