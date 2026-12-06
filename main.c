@@ -1019,6 +1019,7 @@ struct var_t {
   int dead;         // its block has ended
   int is_extern;    // a global that lives in C (e.g. stdout)
   const char* sym;  // its real symbol name, when it differs (macOS: stdout is __stdoutp)
+  struct node_t** ainit; // a global array's values, one per scalar, NULL = 0
 };
 
 
@@ -1402,6 +1403,8 @@ static struct type_t* parse_type (struct parser_t* p) {
 }
 
 // u8 grid[3][4] -> array of 3 arrays of 4 u8
+static int peek_is_rbracket(struct parser_t* p);
+
 static struct type_t* parse_array_suffix(struct parser_t* p, struct type_t* t) {
   int dims[8];
   int nd = 0;
@@ -1416,6 +1419,20 @@ static struct type_t* parse_array_suffix(struct parser_t* p, struct type_t* t) {
   if (nd > 0 && (t->kind == TY_VOID || !t->complete)) fail("array of an incomplete type");
   for (int i = nd - 1; i >= 0; i--) t = array_of(t, dims[i]);
   return t;
+}
+
+// like parse_array_suffix, but the first size may be left out ('[]'): its length comes from the initializer
+static struct type_t* parse_decl_array_suffix(struct parser_t* p, struct type_t* t, int* open) {
+  *open = 0;
+  if (p->curr.type == TOK_LBRACKET && peek_is_rbracket(p)) {
+    advance(p);
+    advance(p);
+    *open = 1;
+    struct type_t* rest = parse_array_suffix(p, t);
+    if (rest->kind == TY_VOID || !rest->complete) fail("array of an incomplete type");
+    return array_of(rest, 1);   // placeholder length, fixed once the values are counted
+  }
+  return parse_array_suffix(p, t);
 }
 
 static void check_object_type(struct type_t* t) {
@@ -2274,25 +2291,175 @@ static struct node_t* parse_expr(struct parser_t* p) {
 //==== statements =====================================================================
 
 // T name;   T name := value;   T name[4];   (no ';')
+//==== array initializers: { 1, 2, 3 }, nested lists, and "text" for u8 arrays =========
+
+struct init_t {
+  struct node_t* expr;      // a single value (NULL for a { ... } list)
+  struct init_t** kids;     // the values of a { ... } list
+  int n;
+  int pos, end;             // source span, for errors
+};
+
+static struct init_t* parse_init(struct parser_t* p) {
+  struct init_t* in = calloc(1, sizeof(struct init_t));
+  in->pos = p->curr.pos;
+  if (p->curr.type != TOK_LBRACE) {
+    in->expr = parse_expr(p);
+    in->end = p->prev_end;
+    return in;
+  }
+  advance(p);
+  int cap = 8;
+  in->kids = malloc(sizeof(struct init_t*) * cap);
+  while (p->curr.type != TOK_RBRACE) {
+    if (in->n == cap) { cap *= 2; in->kids = realloc(in->kids, sizeof(struct init_t*) * cap); }
+    in->kids[in->n++] = parse_init(p);
+    if (p->curr.type == TOK_COMMA) { advance(p); continue; }
+    if (p->curr.type != TOK_RBRACE) report("expected ',' or '}' in the list of values, found %s", found_text(p));
+  }
+  advance(p);
+  in->end = p->prev_end;
+  return in;
+}
+
+static int is_text_array(struct type_t* t) {
+  return t->kind == TY_ARRAY && t->base->kind == TY_INT && t->base->size == 1 && t != ty_bool;
+}
+
+static int is_string_init(struct init_t* in) {
+  return in->expr && in->expr->type == NODE_STR;
+}
+
+// how many elements an initializer gives the outermost array (for 'name[]')
+static int init_length(struct init_t* in, struct type_t* ty) {
+  if (is_string_init(in) && is_text_array(ty)) return in->expr->slen + 1;
+  if (in->expr) report_at(in->pos, in->end, "write the values in braces, e.g. { 1, 2, 3 }", "an array needs a list of values");
+  if (in->n == 0) report_at(in->pos, in->end, "give it at least one value, or write the size: i32 a[10];", "cannot work out the length of an empty array");
+  return in->n;
+}
+
+// check an initializer against a type; call leaf(ctx, flat_index, element_type, value) for every value
+typedef void (*init_leaf_fn)(void* ctx, int index, struct type_t* ty, struct node_t* value);
+
+static int scalar_count(struct type_t* t) {
+  int n = 1;
+  while (t->kind == TY_ARRAY) { n *= t->arr_len; t = t->base; }
+  return n;
+}
+
+static void walk_init(struct init_t* in, struct type_t* ty, int base, init_leaf_fn leaf, void* ctx) {
+  if (ty->kind == TY_ARRAY) {
+    if (is_string_init(in) && is_text_array(ty)) {
+      int n = in->expr->slen;
+      if (n + 1 > ty->arr_len) {
+        report_at(in->pos, in->end, fmt_msg("make the array at least %d long (the text plus its ending 0), or write u8 name[] to size it automatically", n + 1),
+                  "text of %d characters does not fit in '%s'", n, type_name(ty));
+      }
+      for (int i = 0; i < n; i++) {
+        struct node_t* c = new_num((unsigned char)in->expr->str[i]);
+        c->pos = in->pos; c->end = in->end;
+        check_assign(ty->base, c);
+        leaf(ctx, base + i, ty->base, c);
+      }
+      return;   // the rest, including the ending 0, stays zero
+    }
+    if (in->expr) {
+      report_at(in->pos, in->end, "write the values in braces, e.g. { 1, 2, 3 }", "'%s' needs a list of values", type_name(ty));
+    }
+    if (ty->base->kind == TY_ARRAY) {
+      for (int i = 0; i < in->n; i++) {
+        struct init_t* row = in->kids[i];
+        if (row->expr && !(is_string_init(row) && is_text_array(ty->base))) {
+          report_at(row->pos, row->end, "give each row its own braces: {{1, 2}, {3, 4}}",
+                    "'%s' is an array of rows, so each value here must be a row '%s'", type_name(ty), type_name(ty->base));
+        }
+      }
+    }
+    if (in->n > ty->arr_len) {
+      struct init_t* extra = in->kids[ty->arr_len];
+      report_at(extra->pos, extra->end, fmt_msg("'%s' holds %d values; make it bigger, or write [] to size it automatically", type_name(ty), ty->arr_len),
+                "too many values: %d given", in->n);
+    }
+    int step = scalar_count(ty->base);
+    for (int i = 0; i < in->n; i++) walk_init(in->kids[i], ty->base, base + i * step, leaf, ctx);
+    return;
+  }
+  if (!in->expr) {
+    if (ty->kind == TY_STRUCT) report_at(in->pos, in->end, "set its fields one by one for now: p.x := 1;", "struct values in braces are not supported yet");
+    report_at(in->pos, in->end, NULL, "unexpected list of values: '%s' holds a single value", type_name(ty));
+  }
+  check_assign(ty, in->expr);
+  leaf(ctx, base, ty, in->expr);
+}
+
+// locals: zero the array, then one assignment per value
+struct local_init_ctx { struct node_t* elems; struct node_t* tail; struct node_t* var; };
+
+static void local_init_leaf(void* vctx, int index, struct type_t* ty, struct node_t* value) {
+  struct local_init_ctx* c = vctx;
+  struct node_t* first = new_bin(c->var, NULL, NODE_ADDR);           // &array as a pointer to its first scalar
+  first->ty = ptr_to(ty);
+  struct node_t* target = new_deref(make_add(first, new_num(index)));
+  struct node_t* a = new_bin(target, value, NODE_ASSIGN);
+  if (!c->elems) c->elems = a; else c->tail->next = a;
+  c->tail = a;
+}
+
+// globals: every value must be a constant; they are written straight into the program's data
+static void global_init_leaf(void* vctx, int index, struct type_t* ty, struct node_t* value) {
+  struct node_t** vals = vctx;
+  (void)ty;
+  if (value->type != NODE_NUM && value->type != NODE_FNUM && value->type != NODE_STR) {
+    report_at(value->pos, value->end, "use a number, a character, or \"text\" here; compute other values inside a function",
+              "a global's values must be constants");
+  }
+  vals[index] = value;
+}
+
 static struct node_t* parse_decl(struct parser_t* p) {
   struct type_t* ty = parse_type(p);
   if (p->curr.type != TOK_IDENT) fail_name(p, "a variable name");
 
   const char* name = p->curr.name;
   int len = p->curr.len;
+  int name_pos = p->curr.pos, name_end = p->curr.end;
   advance(p);
-  ty = parse_array_suffix(p, ty);
+  int open = 0;
+  ty = parse_decl_array_suffix(p, ty, &open);
   check_object_type(ty);
 
   struct node_t* value = NULL;
+  struct init_t* list = NULL;
   if (p->curr.type == TOK_ASSIGN) {
     advance(p);
-    value = parse_expr(p);
-    check_assign(ty, value);
+    if (p->curr.type == TOK_LBRACE || (ty->kind == TY_ARRAY && p->curr.type == TOK_STRING)) {
+      list = parse_init(p);
+      if (open) ty = array_of(ty->base, init_length(list, ty));
+    } else {
+      value = parse_expr(p);
+      if (ty->kind == TY_ARRAY) report_at(value->pos, value->end, "write the values in braces, e.g. { 1, 2, 3 }", "an array needs a list of values");
+      check_assign(ty, value);
+    }
+  }
+  if (open && !list) {
+    report_at(name_pos, name_end, "give it a size, i32 a[10];, or values, i32 a[] := {1, 2, 3};", "'%.*s[]' needs values to work out its length", len, name);
   }
 
   int offset = declare_var(p,name,len,ty);
-  return new_bin(new_var(offset,ty),value,NODE_ASSIGN);
+  struct node_t* decl = new_bin(new_var(offset,ty),value,NODE_ASSIGN);
+  if (!list) return decl;
+
+  if (ty->kind != TY_ARRAY) {
+    if (ty->kind == TY_STRUCT) report_at(list->pos, list->end, "set its fields one by one for now: p.x := 1;", "struct values in braces are not supported yet");
+    report_at(list->pos, list->end, NULL, "unexpected list of values: '%s' holds a single value", type_name(ty));
+  }
+  struct local_init_ctx ctx = { NULL, NULL, new_var(offset, ty) };
+  walk_init(list, ty, 0, local_init_leaf, &ctx);
+  decl->next = ctx.elems;
+  struct node_t* block = calloc(1, sizeof(struct node_t));
+  block->type = NODE_BLOCK;
+  block->left = decl;
+  return block;
 }
 
 // a declaration, an assignment, x++, or a call (no ';')
@@ -2302,6 +2469,10 @@ static struct token_t peek(struct parser_t* p) {
   struct token_t t = lex_token(&tmp);
   err_pos = sp; err_end = se; err_line = sl;
   return t;
+}
+
+static int peek_is_rbracket(struct parser_t* p) {
+  return peek(p).type == TOK_RBRACKET;
 }
 
 static struct node_t* parse_simple(struct parser_t* p) {
@@ -2860,11 +3031,31 @@ static void parse_top_lvl(struct parser_t* p) {
   }
   if (is_extern) fail("only functions can be extern");
 
-  ty = parse_array_suffix(p, ty);
+  int name_pos = p->prev_end - tlen;
+  int open = 0;
+  ty = parse_decl_array_suffix(p, ty, &open);
   check_object_type(ty);
 
   if (p->curr.type != TOK_ASSIGN && p->curr.type != TOK_SEMI) {
     report("parse error: expected '(' or ';' after '%.*s'\n", tlen, tname);
+  }
+
+  // an array with values: { 1, 2, 3 } or "text"
+  if (p->curr.type == TOK_ASSIGN && ty->kind == TY_ARRAY) {
+    advance(p);
+    if (p->curr.type != TOK_LBRACE && p->curr.type != TOK_STRING) {
+      report("an array needs a list of values in braces, e.g. { 1, 2, 3 }, found %s", found_text(p));
+    }
+    struct init_t* list = parse_init(p);
+    if (open) ty = array_of(ty->base, init_length(list, ty));
+    struct var_t* g = declare_global(p, tname, tlen, ty);
+    g->ainit = calloc(scalar_count(ty), sizeof(struct node_t*));
+    walk_init(list, ty, 0, global_init_leaf, g->ainit);
+    expect(p,TOK_SEMI,"expected ';'");
+    return;
+  }
+  if (open) {
+    report_at(name_pos, name_pos + tlen, "give it a size, i32 a[10];, or values, i32 a[] := {1, 2, 3};", "'%.*s[]' needs values to work out its length", tlen, tname);
   }
 
   struct var_t* g = declare_global(p, tname, tlen, ty);
@@ -3223,7 +3414,7 @@ static void c_struct(struct parser_t* p, struct json_t* d, struct json_t* idmap_
     snprintf(key, sizeof key, "%s %s", union_ ? "union" : "struct", name);
     if (cmap_find(key) && cmap_find(key)->ty) return;   // already have its definition
   }
-  if (!jtrue(d, "completeDefinition") || union_) {
+  if (!jtrue(d, "completeDefinition")) {
     if (name && !cmap_find(key)) cmap_add(key, NULL);   // opaque
     return;
   }
@@ -3234,7 +3425,7 @@ static void c_struct(struct parser_t* p, struct json_t* d, struct json_t* idmap_
   st->name = name ? strdup(name) : "(unnamed)";
   st->name_len = (int)strlen(st->name);
   st->align = 1;
-  int cap = 8, offset = 0, ok = 1;
+  int cap = 8, offset = 0, ok = 1, biggest = 0;
   st->fields = malloc(sizeof(struct field_t) * cap);
   for (int i = 0; inner && i < inner->n && ok; i++) {
     struct json_t* f = inner->items[i];
@@ -3246,6 +3437,7 @@ static void c_struct(struct parser_t* p, struct json_t* d, struct json_t* idmap_
     struct type_t* ft = c_type_of(f);
     if (!ft || ft->kind == TY_VOID || !ft->complete) { ok = 0; break; }
     if (st->nfields == cap) { cap *= 2; st->fields = realloc(st->fields, sizeof(struct field_t) * cap); }
+    if (union_) offset = 0;                     // a union's fields all start at 0
     offset = align_up(offset, ft->align);
     struct field_t* fd = &st->fields[st->nfields++];
     fd->name = strdup(jstr(f, "name"));
@@ -3253,13 +3445,14 @@ static void c_struct(struct parser_t* p, struct json_t* d, struct json_t* idmap_
     fd->ty = ft;
     fd->offset = offset;
     offset += ft->size;
+    if (offset > biggest) biggest = offset;
     if (ft->align > st->align) st->align = ft->align;
   }
   if (!ok) {
     if (name && !cmap_find(key)) cmap_add(key, NULL);
     return;
   }
-  st->size = align_up(offset, st->align);
+  st->size = align_up(biggest, st->align);    // a union is as big as its biggest field
   st->complete = 1;
   if (name) {
     cmap_add(key, st);
@@ -3861,6 +4054,37 @@ static char* ll_string(const char* s, int len) {
   return S("@.str.%d", ll_nstrs++);
 }
 
+// the typed LLVM spelling of an array ([3 x i32]); nullC normally treats arrays as plain bytes
+static char* ll_array_type(struct type_t* t) {
+  if (t->kind != TY_ARRAY) return S("%s", lt(t));
+  return S("[%d x %s]", t->arr_len, ll_array_type(t->base));
+}
+
+// a constant for a global array with values: [3 x i32] [i32 1, i32 2, i32 0]
+static char* ll_const_array(struct type_t* t, struct node_t** vals, int* k) {
+  if (t->kind != TY_ARRAY) {
+    struct node_t* v = vals[(*k)++];
+    if (!v) return t->kind == TY_FLOAT ? ll_fconst(0.0, t) : ll_const(0, t);
+    if (v->type == NODE_STR) return ll_string(v->str, v->slen);
+    if (t->kind == TY_FLOAT) return ll_fconst(v->type == NODE_FNUM ? v->fnum : (double)v->num_val, t);
+    return ll_const(v->num_val, t);
+  }
+  size_t cap = 64, n = 0;
+  char* b = malloc(cap);
+  b[n++] = '[';
+  for (int i = 0; i < t->arr_len; i++) {
+    char* item = ll_const_array(t->base, vals, k);
+    char* elem = S("%s%s %s", i ? ", " : "", ll_array_type(t->base), item);
+    size_t m = strlen(elem);
+    while (n + m + 2 > cap) { cap *= 2; b = realloc(b, cap); }
+    memcpy(b + n, elem, m);
+    n += m;
+  }
+  b[n++] = ']';
+  b[n] = '\0';
+  return b;
+}
+
 static void ll_print_string_data(const char* s, int len) {
   out("c\"");
   for (int i = 0; i < len; i++) {
@@ -4330,6 +4554,10 @@ static void ll_program(struct parser_t* p, struct node_t* tree) {
         if (h->is_extern && strcmp(h->sym ? h->sym : h->name, sym) == 0) seen = 1;
       }
       if (!seen) out("@%s = external global %s\n", sym, lt(g->ty));
+    } else if (g->ainit) {
+      int k = 0;
+      char* init = ll_const_array(g->ty, g->ainit, &k);
+      out("@%.*s = global %s %s, align %d\n", g->len, g->name, ll_array_type(g->ty), init, g->ty->align);
     } else if (is_aggregate(g->ty)) {
       out("@%.*s = global %s zeroinitializer, align %d\n", g->len, g->name, lt(g->ty), g->ty->align);
     } else if (g->ty->kind == TY_FLOAT) {
