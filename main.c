@@ -49,6 +49,10 @@ enum token_type_t{
   TOK_U8, TOK_U16, TOK_U32,
   TOK_BOOL, TOK_CHAR,
 
+  TOK_TRUE,
+  TOK_FALSE,
+  TOK_NULL,
+
   TOK_IDENT,
 
   TOK_LPAREN,
@@ -301,6 +305,9 @@ static const struct keyword_t keywords[] = {
   {"u8",TOK_U8},
   {"char",TOK_CHAR},
   {"bool",TOK_BOOL},
+  {"true",TOK_TRUE},
+  {"false",TOK_FALSE},
+  {"null",TOK_NULL},
   {"if",TOK_IF},
   {"else",TOK_ELSE},
   {"while",TOK_WHL},
@@ -1231,6 +1238,7 @@ struct node_t {
   struct type_t* ty;
   int pos, end;     // source span, for error messages
   int big;          // a literal above 2^63-1 (only fits u64)
+  int fixed;        // for true , false and null
   union {
     long long num_val;    // when type = node num
     double fnum;          // when type = node fnum
@@ -1463,7 +1471,7 @@ static struct node_t* new_bin(struct node_t* l, struct node_t* r,enum node_type_
 }
 
 static int is_lit(struct node_t* n) {
-  return n->type == NODE_NUM;
+  return n->type == NODE_NUM && !n->fixed;
 }
 
 static int is_flit(struct node_t* n) {
@@ -1471,7 +1479,7 @@ static int is_flit(struct node_t* n) {
 }
 
 static int is_anylit(struct node_t* n) {
-  return n->type == NODE_NUM || n->type == NODE_FNUM;
+  return (n->type == NODE_NUM && !n->fixed) || n->type == NODE_FNUM;
 }
 
 static int is_float_ty(struct type_t* t) {
@@ -1876,6 +1884,22 @@ static struct node_t* parse_primary_inner(struct parser_t* p) {
   if (p->curr.type == TOK_NUMBER) {
     struct node_t* n = new_num(p->curr.num_val);
     if (p->curr.big) { n->big = 1; n->ty = ty_u64; }
+    advance(p);
+    return n;
+  }
+  
+  if (p->curr.type == TOK_TRUE || p->curr.type == TOK_FALSE) {
+    struct node_t* n = new_num(p->curr.type == TOK_TRUE);
+    n->ty = ty_bool;
+    n->fixed = 1;
+    advance(p);
+    return n;
+  }
+
+  if (p->curr.type == TOK_NULL) {
+    struct node_t* n = new_num(0);
+    n->ty = ptr_to(ty_void);
+    n->fixed = 1;
     advance(p);
     return n;
   }
@@ -3071,6 +3095,20 @@ static void parse_top_lvl(struct parser_t* p) {
       advance(p);
     } else {
       if (ty->kind != TY_INT && ty->kind != TY_PTR && ty->kind != TY_FLOAT) fail("only numbers and pointers can have an initializer");
+      if (p->curr.type == TOK_TRUE || p->curr.type == TOK_FALSE) {
+        if (ty != ty_bool) report_help("true and false only go in a 'bool'", "type mismatch: expected '%s', found 'bool'", type_name(ty));
+        g->init = p->curr.type == TOK_TRUE;
+        advance(p);
+        expect(p,TOK_SEMI,"expected ';'");
+        return;
+      }
+      if (p->curr.type == TOK_NULL) {
+        if (ty->kind != TY_PTR) report_help("null only goes in a pointer", "type mismatch: expected '%s', found 'void*'", type_name(ty));
+        g->init = 0;
+        advance(p);
+        expect(p,TOK_SEMI,"expected ';'");
+        return;
+      }
       int sign = 1;
       if (p->curr.type == TOK_MINUS) {sign = -1;advance(p);}
       if (p->curr.type == TOK_FLOAT || (ty->kind == TY_FLOAT && p->curr.type == TOK_NUMBER)) {
