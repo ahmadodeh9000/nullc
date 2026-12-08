@@ -97,6 +97,17 @@
     "declarations": {
       "patterns": [
         {
+          "match": "\\b(const)\\s+[A-Za-z_][A-Za-z0-9_]*\\**\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": {
+              "name": "storage.modifier.nullc"
+            },
+            "2": {
+              "name": "constant.other.nullc"
+            }
+          }
+        },
+        {
           "match": "\\b(struct|enum)\\s+([A-Za-z_][A-Za-z0-9_]*)",
           "captures": {
             "1": {
@@ -116,12 +127,20 @@
     "keywords": {
       "patterns": [
         {
+          "name": "constant.language.nullc",
+          "match": "\\b(true|false|null)\\b"
+        },
+        {
           "name": "keyword.control.nullc",
           "match": "\\b(if|else|while|for|break|continue|return)\\b"
         },
         {
           "name": "support.function.builtin.nullc",
           "match": "\\b(print|sizeof)\\b"
+        },
+        {
+          "name": "storage.modifier.nullc",
+          "match": "\\bconst\\b"
         }
       ]
     },

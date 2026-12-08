@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.2.3
+- Highlighting for const, true, false and null
+- Snippets: const, loop (while true), ifnull
+
 ## 0.2.1
 - New logo
 

@@ -53,6 +53,8 @@ enum token_type_t{
   TOK_FALSE,
   TOK_NULL,
 
+  TOK_CONST,
+
   TOK_IDENT,
 
   TOK_LPAREN,
@@ -311,6 +313,7 @@ static const struct keyword_t keywords[] = {
   {"if",TOK_IF},
   {"else",TOK_ELSE},
   {"while",TOK_WHL},
+  {"const", TOK_CONST},
   {"return",TOK_RET},
   {"i64",TOK_I64},
   {"u64",TOK_U64},
@@ -1057,6 +1060,7 @@ struct const_t {
   long long val;
   int is_float;     // from a C #define like M_PI
   double fval;
+  int is_bool; // for const bool
 };
 
 #define MAX_VARS 2048
@@ -1418,9 +1422,21 @@ static struct type_t* parse_array_suffix(struct parser_t* p, struct type_t* t) {
   int nd = 0;
   while (p->curr.type == TOK_LBRACKET) {
     advance(p);
-    if (p->curr.type != TOK_NUMBER || p->curr.num_val <= 0) fail("array size must be a positive number");
+    //if (p->curr.type != TOK_NUMBER || p->curr.num_val <= 0) fail("array size must be a positive number");
+    //if (nd == 8) fail("too many array dimensions");
+    //dims[nd++] = (int)p->curr.num_val;
+
+    long long size = 0;
+    if (p->curr.type == TOK_NUMBER) size = p->curr.num_val;
+    else if (p->curr.type == TOK_IDENT) {
+      struct const_t* c = find_const(p, p->curr.name, p->curr.len);   // const i32 N := 10;  i32 a[N];
+      if (!c || c->is_float || c->is_bool) fail("array size must be a number or an integer const");
+      size = c->val;
+    }
+    if (size <= 0) fail("array size must be a positive number");
     if (nd == 8) fail("too many array dimensions");
-    dims[nd++] = (int)p->curr.num_val;
+    dims[nd++] = (int)size;
+
     advance(p);
     expect(p, TOK_RBRACKET, "expected ']'");
   }
@@ -1963,7 +1979,13 @@ static struct node_t* parse_primary_inner(struct parser_t* p) {
     if (g && g->sym) return new_gvar(g->sym, (int)strlen(g->sym), g->ty);
     if (g) return new_gvar(tname, tlen, g->ty);
     struct const_t* c = find_const(p, tname, tlen);
-    if (c) return c->is_float ? new_fnum(c->fval) : new_num(c->val);
+    //if (c) return c->is_float ? new_fnum(c->fval) : new_num(c->val);
+    if (c) {
+      if (c->is_float) return new_fnum(c->fval);
+      struct node_t* n = new_num(c->val);
+      if (c->is_bool) { n->ty = ty_bool; n->fixed = 1; }
+      return n;
+    }
 
     struct suggest_t sg;
     suggest_start(&sg, tname, tlen);
@@ -2864,6 +2886,40 @@ static void parse_struct(struct parser_t* p) {
   st->complete = 1;
 }
 
+// const T NAME := value;   a name for a value known while compiling
+static void parse_const(struct parser_t* p) {
+  advance(p);
+  struct type_t* ty = parse_type(p);
+  if (ty->kind != TY_INT && ty->kind != TY_FLOAT) fail("a const holds a number or a bool");
+  if (p->curr.type != TOK_IDENT) fail_name(p, "a const name");
+  const char* name = p->curr.name;
+  int len = p->curr.len;
+  if (find_const(p, name, len) || find_global(p, name, len) || find_func(p, name, len)) {
+    report("'%.*s' is already used, pick another name", len, name);
+  }
+  advance(p);
+  expect(p, TOK_ASSIGN, "expected ':=' after the const name");
+  struct node_t* v = parse_expr(p);
+  check_assign(ty, v);
+  if (v->type != NODE_NUM && v->type != NODE_FNUM) {
+    report_at(v->pos, v->end, "use numbers and other consts only; variables and calls only exist when the program runs",
+              "a const's value must be known while compiling");
+  }
+  expect(p, TOK_SEMI, "expected ';'");
+  if (p->nconsts == MAX_CONSTS) fail("too many consts");
+  struct const_t* c = &p->consts[p->nconsts++];
+  memset(c, 0, sizeof(*c));
+  c->name = name;
+  c->len = len;
+  if (ty->kind == TY_FLOAT) {
+    c->is_float = 1;
+    c->fval = v->type == NODE_FNUM ? v->fnum : (double)v->num_val;
+  } else {
+    c->val = v->num_val;
+    c->is_bool = ty == ty_bool;
+  }
+}
+
 // enum Name { A, B = 5, C }
 static void parse_enum(struct parser_t* p) {
   advance(p);
@@ -3028,9 +3084,10 @@ static void parse_import(struct parser_t* p) {
 }
 
 static void parse_top_lvl(struct parser_t* p) {
-  if (p->curr.type == TOK_IMPORT) { parse_import(p); return; }
-  if (p->curr.type == TOK_STRUCT) { parse_struct(p); return; }
-  if (p->curr.type == TOK_ENUM)   { parse_enum(p); return; }
+  if (p->curr.type == TOK_IMPORT)   { parse_import(p); return; }
+  if (p->curr.type == TOK_STRUCT)   { parse_struct(p); return; }
+  if (p->curr.type == TOK_ENUM)     { parse_enum(p);   return; }
+    if (p->curr.type == TOK_CONST)  { parse_const(p);  return; }
 
   int is_extern = 0;
   if (p->curr.type == TOK_EXTERN) { is_extern = 1; advance(p); }
@@ -3111,6 +3168,24 @@ static void parse_top_lvl(struct parser_t* p) {
       }
       int sign = 1;
       if (p->curr.type == TOK_MINUS) {sign = -1;advance(p);}
+
+      struct const_t* c = p->curr.type == TOK_IDENT ? find_const(p, p->curr.name, p->curr.len) : NULL;
+      if (c) {                                         // i32 speed := WIDTH;
+        if (c->is_bool) {
+          if (ty != ty_bool || sign < 0) report_help("a bool const only goes in a 'bool'", "type mismatch: expected '%s', found 'bool'", type_name(ty));
+          g->init = c->val;
+        } else if (c->is_float || ty->kind == TY_FLOAT) {
+          if (ty->kind != TY_FLOAT) report_help(fmt_msg("cast it inside a function, or make this a float"), "type mismatch: expected '%s', found a float const", type_name(ty));
+          g->finit = sign * (c->is_float ? c->fval : (double)c->val);
+        } else {
+          check_lit(sign * c->val, ty);
+          g->init = sign * c->val;
+        }
+        advance(p);
+        expect(p,TOK_SEMI,"expected ';'");
+        return;
+      }
+
       if (p->curr.type == TOK_FLOAT || (ty->kind == TY_FLOAT && p->curr.type == TOK_NUMBER)) {
         if (ty->kind != TY_FLOAT) fail("type mismatch, a float needs a float variable");
         g->finit = sign * (p->curr.type == TOK_FLOAT ? p->curr.fval : (double)p->curr.num_val);
