@@ -1,6 +1,12 @@
 // nullc: a small c-like compiler 
 // @author: ahmad odeh 
 
+
+/**
+ * TODO: 1) maybe add defer keyword next week
+ *       2) and start writing nullc.nc so i can finally bootstrap ig
+ */
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2828,8 +2834,8 @@ static int always_returns(struct node_t* s) {
       return 0;
     }
     case NODE_IF: return s->els && always_returns(s->then) && always_returns(s->els);
-    case NODE_FOR: return (!s->fcond || (is_lit(s->fcond) && s->fcond->num_val != 0)) && !has_break(s->fbody);
-    case NODE_WHL: return is_lit(s->wcond) && s->wcond->num_val != 0 && !has_break(s->stmts);
+    case NODE_FOR: return (!s->fcond || (s->fcond->type == NODE_NUM && s->fcond->num_val != 0)) && !has_break(s->fbody);   // for (;;) and for (;true;)
+    case NODE_WHL: return s->wcond->type == NODE_NUM && s->wcond->num_val != 0 && !has_break(s->stmts);                      // while (1) and while (true)
     case NODE_CALL: return name_eq(s->cname, s->clen, "exit", 4) || name_eq(s->cname, s->clen, "abort", 5);
     default: return 0;
   }
