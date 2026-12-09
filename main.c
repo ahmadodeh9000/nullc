@@ -80,6 +80,7 @@ enum token_type_t{
   TOK_AND,  // &&
   TOK_OR,   // ||
   TOK_NOT,  // !
+  TOK_QQ,   // ??
 
   TOK_BAND, // bitwise and
   TOK_BOR,  // bitwise or
@@ -135,6 +136,7 @@ struct lexer_t {
 
 static int err_line = 1;            // kept for imports; the real position is err_pos
 static const char* err_file = "?";
+static int opt_debug = 0;            // -debug: check pointers for null while the program runs
 static const char* err_src = "";    // source text of the file being compiled
 static int err_pos = 0;             // byte offset where the current token starts
 static int err_end = 0;             // and where it ends
@@ -577,6 +579,13 @@ static struct token_t next_token(struct lexer_t* lx) {
       return tok;
     }
 
+    if (c == '?') {
+      if (lx->src[lx->curr_pos + 1] != '?') report_help("nullC has no '?:', use an if; '?\?' handles null pointers", "unexpected '?'");
+      tok.type = TOK_QQ;
+      lx->curr_pos += 2;
+      return tok;
+    }
+
     if (c == ';') {
       tok.type = TOK_SEMI;
       lx->curr_pos++;
@@ -950,6 +959,7 @@ struct type_t {
   struct field_t* fields;
   int nfields;
   int complete;
+  int nonnull;           // T!: a pointer that is never null
 };
 
 
@@ -1233,6 +1243,7 @@ enum node_type_t {
   NODE_FOR,
   NODE_BREAK,
   NODE_CONTINUE,
+  NODE_COALESCE,   // a ?? b : cond = a, then = fallback value, els = fallback statement
   NODE_FNUM,
 };
 
@@ -1243,6 +1254,7 @@ struct node_t {
   int pos, end;     // source span, for error messages
   int big;          // a literal above 2^63-1 (only fits u64)
   int fixed;        // for true , false and null
+  const char* where; // "file.nc:12", for runtime error messages
   union {
     long long num_val;    // when type = node num
     double fnum;          // when type = node fnum
@@ -1288,6 +1300,9 @@ static struct node_t* parse_expr(struct parser_t* p);
 static struct node_t* parse_stmt(struct parser_t* p);
 static struct node_t* parse_stmt_list(struct parser_t* p, enum token_type_t stop);
 static void check_assign(struct type_t* target, struct node_t* value);
+static int is_nonnull(struct node_t* v);
+static char* src_where(int pos);
+static int always_returns(struct node_t* s);
 static struct node_t* make_add(struct node_t* l, struct node_t* r);
 
 static char* found_text(struct parser_t* p);
@@ -1320,7 +1335,7 @@ static char* type_name(struct type_t* t) {
     case TY_INT:   snprintf(b, sizeof b, "%c%d", t->is_signed ? 'i' : 'u', t->size * 8); break;
     case TY_FLOAT: snprintf(b, sizeof b, "f%d", t->size * 8); break;
     case TY_VOID:  snprintf(b, sizeof b, "void"); break;
-    case TY_PTR:   { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s*", bn); free(bn); break; }
+    case TY_PTR:   { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s%c", bn, t->nonnull ? '!' : '*'); free(bn); break; }
     case TY_ARRAY: { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s[%d]", bn, t->arr_len); free(bn); break; }
     case TY_STRUCT: snprintf(b, sizeof b, "%.*s", t->name_len, t->name); break;
   }
@@ -1406,9 +1421,15 @@ static struct type_t* parse_type (struct parser_t* p) {
   advance(p);
 
   // self note: this is for evil ptrs like int *******fuck me;
-  while (p->curr.type == TOK_STAR) {
+  while (p->curr.type == TOK_STAR || p->curr.type == TOK_NOT) {
+    int bang = p->curr.type == TOK_NOT;
     advance(p);
     t = ptr_to(t);
+    if (bang) {   // T! : a pointer that is never null
+      t->nonnull = 1;
+      if (p->curr.type == TOK_STAR || p->curr.type == TOK_NOT) fail("'!' must come last in a type: write 'T*!', not 'T!*'");
+      break;
+    }
   }
 
   return t;
@@ -1441,6 +1462,7 @@ static struct type_t* parse_array_suffix(struct parser_t* p, struct type_t* t) {
     expect(p, TOK_RBRACKET, "expected ']'");
   }
   if (nd > 0 && (t->kind == TY_VOID || !t->complete)) fail("array of an incomplete type");
+  if (nd > 0 && t->kind == TY_PTR && t->nonnull) report_help("use a normal pointer array, e.g. 'Node* items[8]'", "an array cannot hold '%s' (its items start empty)", type_name(t));
   for (int i = nd - 1; i >= 0; i--) t = array_of(t, dims[i]);
   return t;
 }
@@ -1448,6 +1470,7 @@ static struct type_t* parse_array_suffix(struct parser_t* p, struct type_t* t) {
 // like parse_array_suffix, but the first size may be left out ('[]'): its length comes from the initializer
 static struct type_t* parse_decl_array_suffix(struct parser_t* p, struct type_t* t, int* open) {
   *open = 0;
+  if (p->curr.type == TOK_LBRACKET && t->kind == TY_PTR && t->nonnull) report_help("use a normal pointer array, e.g. 'Node* items[8]'", "an array cannot hold '%s' (its items start empty)", type_name(t));
   if (p->curr.type == TOK_LBRACKET && peek_is_rbracket(p)) {
     advance(p);
     advance(p);
@@ -1846,6 +1869,7 @@ static struct node_t* new_deref(struct node_t* ptr) {
   if (ptr->ty->base->kind == TY_VOID) fail_at(ptr, "cast it to a real pointer type first, e.g. (u8*)p", "cannot dereference a void*");
   struct node_t* n = new_bin(ptr, NULL, NODE_DEREF);
   n->ty = ptr->ty->base;                       // *(int*) is int
+  if (opt_debug) n->where = src_where(ptr->pos);
   return n;
 }
 
@@ -2005,6 +2029,8 @@ static struct node_t* parse_primary_inner(struct parser_t* p) {
       int ck = child->ty->kind, tk = ty->kind;
       if ((ck != TY_INT && ck != TY_PTR && ck != TY_FLOAT) || (tk != TY_INT && tk != TY_PTR && tk != TY_FLOAT)) fail("can only cast numbers and pointers");
       if ((ck == TY_FLOAT && tk == TY_PTR) || (ck == TY_PTR && tk == TY_FLOAT)) fail("cannot cast between floats and pointers");
+      if (tk == TY_PTR && ty->nonnull && !is_nonnull(child))
+        report_at(child->pos, child->end, "a cast cannot make a pointer non-null; use '?\?', e.g.  p ?\? return;", "cannot cast '%s' to '%s'", type_name(child->ty), type_name(ty));
       struct node_t* c = new_bin(child, NULL, NODE_CAST);
       c->ty = ty;
       return c;
@@ -2174,9 +2200,35 @@ static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* targ
   }
 }
 
+// "file.nc:12" for a source position, used in messages the program prints while running
+static char* src_where(int pos) {
+  int line = 1;
+  for (int i = 0; i < pos && err_src[i]; i++) if (err_src[i] == '\n') line++;
+  return fmt_msg("%s:%d", err_file, line);
+}
+
+// can this value never be null? (a T!, an &address, or a "string")
+static int is_nonnull(struct node_t* v) {
+  if (v->ty->kind == TY_PTR && v->ty->nonnull) return 1;
+  return v->type == NODE_ADDR || v->type == NODE_STR;
+}
+
+// a T! only takes values that can never be null
+static void check_nonnull(struct type_t* target, struct node_t* value) {
+  if (target->kind != TY_PTR || !target->nonnull || is_nonnull(value)) return;
+  char* want = type_name(target);
+  if (value->type == NODE_NUM && value->num_val == 0)
+    report_at(value->pos, value->end, fmt_msg("use '%.*s*' if it can be null", (int)strlen(want) - 1, want), "'%s' can never be null", want);
+  if (value->ty->kind != TY_PTR) return;   // check_assign reports the type mismatch
+  char* got = type_name(value->ty);
+  report_at(value->pos, value->end, "handle null with '?\?', e.g.  ... ?\? return;  or  ... ?\? exit(1);",
+            "'%s' might be null, but '%s' can never be null", got, want);
+}
+
 static void check_assign(struct type_t* target, struct node_t* value) {
   if (target->kind == TY_ARRAY) fail("cannot assign to an array, assign its elements");
   if (value->ty->kind == TY_VOID) fail_at(value, "a void function returns nothing; call it on its own line", "a void function has no value");
+  check_nonnull(target, value);
   if (same_type(target, value->ty)) return;
   if (target->kind == TY_PTR && value->type == NODE_NUM && value->num_val == 0) return;
   if (target->kind == TY_PTR && value->ty->kind == TY_PTR &&
@@ -2330,8 +2382,74 @@ static struct node_t* parse_or (struct parser_t* p) {
   return left;
 }
 
+// does this statement never finish normally? (it returns, breaks, continues or exits)
+static int never_falls_through(struct node_t* s) {
+  if (!s) return 0;
+  if (s->type == NODE_BREAK || s->type == NODE_CONTINUE || always_returns(s)) return 1;
+  if (s->type == NODE_BLOCK) { for (struct node_t* c = s->left; c; c = c->next) if (never_falls_through(c)) return 1; return 0; }
+  if (s->type == NODE_IF) return s->els && never_falls_through(s->then) && never_falls_through(s->els);
+  return 0;
+}
+
+// what comes after '??': return / break / continue / { block } / a value / a void call like exit(1)
+static struct node_t* parse_coalesce(struct parser_t* p, struct node_t* left) {
+  int pos = p->curr.pos;
+  advance(p);   // '??'
+  if (left->ty->kind != TY_PTR) report_at(left->pos, left->end, "'?\?' checks a pointer for null", "'?\?' needs a pointer, found '%s'", type_name(left->ty));
+
+  struct node_t* n = calloc(1, sizeof(struct node_t));
+  n->type = NODE_COALESCE;
+  n->cond = left;
+  n->pos = left->pos;
+  n->where = src_where(pos);
+
+  struct type_t* res = calloc(1, sizeof(struct type_t));
+  *res = *left->ty;
+  res->nonnull = 1;
+  n->ty = res;
+
+  if (p->curr.type == TOK_RET) {
+    advance(p);
+    struct node_t* val = NULL;
+    if (p->curr.type != TOK_SEMI && p->curr.type != TOK_RPAREN && p->curr.type != TOK_COMMA) {
+      if (p->cur_ret->kind == TY_VOID) fail("a void function cannot return a value");
+      val = parse_or(p);
+      check_assign(p->cur_ret, val);
+    } else if (p->cur_ret->kind != TY_VOID) fail("this function must return a value: ?\? return <value>");
+    n->els = new_bin(val, NULL, NODE_RET);
+  }
+  else if (p->curr.type == TOK_BREAK || p->curr.type == TOK_CONTINUE) {
+    if (p->loop_depth == 0) fail("break/continue outside of a loop");
+    n->els = new_bin(NULL, NULL, p->curr.type == TOK_BREAK ? NODE_BREAK : NODE_CONTINUE);
+    advance(p);
+  }
+  else if (p->curr.type == TOK_LBRACE) {
+    n->els = parse_stmt(p);
+    if (!never_falls_through(n->els))
+      report_at(pos, p->prev_end, "end the block with return, break, continue or exit(...)", "the block after '?\?' must not continue past its end");
+  }
+  else {
+    struct node_t* v = parse_or(p);
+    if (v->ty->kind == TY_VOID) {
+      if (v->type != NODE_CALL) fail("expected a value after '?\?'");
+      n->els = v;   // exit(1), panic(...): if it ever returns, the program stops
+    } else {
+      struct type_t* want = calloc(1, sizeof(struct type_t));
+      *want = *left->ty;
+      want->nonnull = 0;
+      check_assign(want, v);
+      n->then = v;
+      res->nonnull = is_nonnull(v);
+    }
+  }
+  n->end = p->prev_end;
+  return n;
+}
+
 static struct node_t* parse_expr(struct parser_t* p) {
-  return parse_or(p);
+  struct node_t* left = parse_or(p);
+  while (p->curr.type == TOK_QQ) left = parse_coalesce(p, left);
+  return left;
 }
 
 //==== statements =====================================================================
@@ -2486,6 +2604,9 @@ static struct node_t* parse_decl(struct parser_t* p) {
       if (ty->kind == TY_ARRAY) report_at(value->pos, value->end, "write the values in braces, e.g. { 1, 2, 3 }", "an array needs a list of values");
       check_assign(ty, value);
     }
+  }
+  if (ty->kind == TY_PTR && ty->nonnull && !value) {
+    report_at(name_pos, name_end, fmt_msg("give it a value: %s %.*s := ... ;", type_name(ty), len, name), "'%.*s' is a '%s', so it needs a value right away", len, name, type_name(ty));
   }
   if (open && !list) {
     report_at(name_pos, name_end, "give it a size, i32 a[10];, or values, i32 a[] := {1, 2, 3};", "'%.*s[]' needs values to work out its length", len, name);
@@ -2857,6 +2978,10 @@ static void parse_struct(struct parser_t* p) {
   while (p->curr.type != TOK_RBRACE) {
     if (p->curr.type == TOK_EOF) fail("expected '}'");
     struct type_t* ft = parse_type(p);
+    if (ft->kind == TY_PTR && ft->nonnull) {
+      char* n = type_name(ft);
+      report_help(fmt_msg("use '%.*s*' for fields; '!' is for locals, parameters and return types", (int)strlen(n) - 1, n), "a struct field cannot be '%s'", n);
+    }
     if (p->curr.type != TOK_IDENT) fail_name(p, "a field name");
     const char* fname = p->curr.name;
     int flen = p->curr.len;
@@ -3111,6 +3236,10 @@ static void parse_top_lvl(struct parser_t* p) {
     return;
   }
   if (is_extern) fail("only functions can be extern");
+  if (ty->kind == TY_PTR && ty->nonnull) {
+    char* n = type_name(ty);
+    report_help(fmt_msg("use '%.*s*' for globals; '!' is for locals, parameters and return types", (int)strlen(n) - 1, n), "a global cannot be '%s'", n);
+  }
 
   int name_pos = p->prev_end - tlen;
   int open = 0;
@@ -4142,11 +4271,27 @@ static char* ll_bool(char* i1) {
 }
 
 // the address of something you can assign to
+static char* ll_string(const char* s, int len);
+
 static char* ll_addr(struct node_t* n) {
   switch (n->type) {
     case NODE_VAR:  return S("%%l%d", -n->offset);
     case NODE_GVAR: return S("@%.*s", n->glen, n->gname);
-    case NODE_DEREF: return ll_val(n->left, n->left->ty);
+    case NODE_DEREF: {
+      char* v = ll_val(n->left, n->left->ty);
+      if (opt_debug && n->where && !is_nonnull(n->left)) {   // -debug: stop with the line instead of crashing
+        char* c = ll_new_tmp();
+        char* bad = ll_new_label();
+        char* ok = ll_new_label();
+        out("  %s = icmp eq ptr %s, null\n", c, v);
+        out("  br i1 %s, label %%%s, label %%%s\n", c, bad, ok);
+        ll_start_block(bad);
+        char* msg = fmt_msg("%s: null pointer used here", n->where);
+        out("  call void @nullc.fail(ptr %s)\n  unreachable\n", ll_string(msg, (int)strlen(msg)));
+        ll_start_block(ok);
+      }
+      return v;
+    }
     case NODE_MEMBER: {
       char* base = ll_addr(n->mbase);
       if (n->moffset == 0) return base;
@@ -4328,8 +4473,43 @@ static char* ll_cmp(struct node_t* n) {
   return ll_bool(c);
 }
 
+static void ll_stmt(struct node_t* s);
+
+// a ?? b : if a is null, run the fallback
+static char* ll_coalesce(struct node_t* n) {
+  char* v = ll_val(n->cond, n->cond->ty);
+  char* c = ll_new_tmp();
+  out("  %s = icmp eq ptr %s, null\n", c, v);
+  char* from = ll_cur;
+  char* isnull = ll_new_label();
+  char* ok = ll_new_label();
+  out("  br i1 %s, label %%%s, label %%%s\n", c, isnull, ok);
+  ll_start_block(isnull);
+  if (n->els) {
+    ll_stmt(n->els);
+    if (!ll_term) {   // e.g. ?? die() and die() returned
+      char* msg = fmt_msg("%s: the call after '?\?' returned, but it must stop the program", n->where);
+      char* m = ll_string(msg, (int)strlen(msg));
+      out("  call void @nullc.fail(ptr %s)\n  unreachable\n", m);
+      ll_term = 1;
+    }
+    ll_start_block(ok);
+    return v;
+  }
+  char* r = ll_val(n->then, n->cond->ty);
+  char* from2 = ll_cur;
+  out("  br label %%%s\n", ok);
+  ll_start_block(ok);
+  char* t = ll_new_tmp();
+  out("  %s = phi ptr [ %s, %%%s ], [ %s, %%%s ]\n", t, v, from, r, from2);
+  return t;
+}
+
 static char* ll_expr(struct node_t* n) {
   switch (n->type) {
+    case NODE_COALESCE:
+      return ll_coalesce(n);
+
     case NODE_NUM:
       return ll_const(n->num_val, n->ty);
 
@@ -4699,6 +4879,22 @@ static void ll_program(struct parser_t* p, struct node_t* tree) {
     if (!f->defined && (f->used || is_printf)) out("declare%s %s @%.*s(%s)\n", ll_ext(f->ret), lt(f->ret), f->len, f->name, ll_decl_params(f));
   }
   if (!have_printf) out("declare i32 @printf(ptr, ...)\n");
+
+  // nullc.fail(msg): print a runtime error and stop
+  int have_fflush = 0, have_abort = 0;
+  for (int i = 0; i < p->nfuncs; i++) {
+    struct func_t* f = &p->funcs[i];
+    if (!f->defined && !f->used) continue;
+    if (name_eq(f->name, f->len, "fflush", 6)) have_fflush = 1;
+    if (name_eq(f->name, f->len, "abort", 5)) have_abort = 1;
+  }
+  if (!have_fflush) out("declare i32 @fflush(ptr)\n");
+  if (!have_abort) out("declare void @abort()\n");
+  out("define private void @nullc.fail(ptr %%m) cold noreturn {\n");
+  out("  call i32 (ptr, ...) @printf(ptr @.fmt_s, ptr %%m)\n");
+  out("  call i32 @fflush(ptr null)\n");
+  out("  call void @abort()\n");
+  out("  unreachable\n}\n");
   out("\n");
 
   for (struct node_t* f = tree; f != NULL; f = f->next) ll_func(f);
@@ -4740,7 +4936,8 @@ static void usage(void) {
     "options:\n"
     "  -O0 -O1 -O2 -O3            optimization level (default -O2)\n"
     "  -lNAME -LDIR               link a C library, e.g. -lm or -lSDL2\n"
-    "  -keep-ll                   keep the generated .ll file next to the program\n");
+    "  -keep-ll                   keep the generated .ll file next to the program\n"
+    "  -debug                     stop with the file and line when a null pointer is used\n");
 }
 
 // the folder nullc itself lives in, so it can find lib/std.nc after being installed
@@ -4812,6 +5009,7 @@ int main(int argc, char** argv) {
     if (strcmp(a, "-o") == 0 && i + 1 < argc) { output = argv[++i]; continue; }
     if (strcmp(a, "-emit-llvm") == 0) { emit_llvm = 1; continue; }
     if (strcmp(a, "-check") == 0) { check = 1; continue; }
+    if (strcmp(a, "-debug") == 0) { opt_debug = 1; continue; }
     if (strcmp(a, "-keep-ll") == 0) { keep_ll = 1; continue; }
     if (a[0] == '-' && a[1] == 'O' && a[2] && !a[3]) { opt = a; continue; }
     if ((a[0] == '-' && (a[1] == 'l' || a[1] == 'L')) && nlibs < 64) { libs[nlibs++] = a; continue; }
