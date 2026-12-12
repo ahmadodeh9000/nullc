@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdarg.h>
+#include <stddef.h>
 #ifdef _WIN32
 // just the one Windows function we need, instead of all of windows.h (whose macros clash with ordinary names)
 __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void* module, char* buf, unsigned long size);
@@ -143,6 +144,8 @@ struct lexer_t {
 static int err_line = 1;            // kept for imports; the real position is err_pos
 static const char* err_file = "?";
 static int opt_debug = 0;            // -debug: check pointers for null while the program runs
+static const char* fw_dirs[16];      // -FDIR: extra folders with macOS frameworks (for import and linking)
+static int nfw_dirs = 0;
 static const char* err_src = "";    // source text of the file being compiled
 static int err_pos = 0;             // byte offset where the current token starts
 static int err_end = 0;             // and where it ends
@@ -1080,10 +1083,10 @@ struct const_t {
 };
 
 #define MAX_VARS 2048
-#define MAX_GLOBALS 8192
-#define MAX_FUNCS 8192
-#define MAX_TYPES 2048
-#define MAX_CONSTS 16384
+#define MAX_GLOBALS 65536
+#define MAX_FUNCS 65536
+#define MAX_TYPES 65536
+#define MAX_CONSTS 262144
 #define MAX_IMPORTS 512
 
 //====== parser main ===================================================================
@@ -1127,35 +1130,83 @@ struct var_t* find_var(struct parser_t* p, const char* name, int len) {
   return NULL;
 }
 
-struct var_t* find_global(struct parser_t* p, const char* name, int len) {
-  for ( int i = 0; i < p->nglobals; i++) {
-    if (name_eq(p->globals[i].name, p->globals[i].len, name, len)) {
-      return &p->globals[i];
-    }
-  }
+//==== name index: a hash table over a table of named entries =========================
+// C headers like SDL or macOS frameworks add tens of thousands of names, so looking them
+// up one by one gets slow. Entries are only ever appended, so the index catches up lazily:
+// before each lookup it adds the entries added since the last one. The first entry with
+// a name wins, like the old front-to-back search.
+struct name_index_t { int* slot; int cap; int count; int done; };
 
-  return NULL;
+static unsigned name_hash(const char* s, int len) {
+  unsigned h = 2166136261u;
+  for (int i = 0; i < len; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+  return h;
+}
+
+#define ENTRY_NAME(base, stride, noff, i) (*(const char**)((base) + (size_t)(i) * (stride) + (noff)))
+#define ENTRY_LEN(base, stride, loff, i)  (*(const int*)((base) + (size_t)(i) * (stride) + (loff)))
+
+// returns the entry's index, or -1
+static int name_index_find(struct name_index_t* ix, const char* base, size_t stride, size_t noff, size_t loff,
+                           int n, const char* name, int len) {
+  while (ix->done < n) {   // catch up with new entries
+    if (2 * (ix->count + 1) > ix->cap) {   // grow and re-add everything
+      int cap = ix->cap ? ix->cap * 2 : 1024;
+      int* slot = calloc((size_t)cap, sizeof(int));
+      for (int k = 0; k < ix->cap; k++) {
+        int e = ix->slot[k];
+        if (!e) continue;
+        unsigned h = name_hash(ENTRY_NAME(base, stride, noff, e - 1), ENTRY_LEN(base, stride, loff, e - 1)) & (unsigned)(cap - 1);
+        while (slot[h]) h = (h + 1) & (unsigned)(cap - 1);
+        slot[h] = e;
+      }
+      free(ix->slot);
+      ix->slot = slot;
+      ix->cap = cap;
+    }
+    int i = ix->done++;
+    const char* en = ENTRY_NAME(base, stride, noff, i);
+    if (!en) continue;
+    int el = ENTRY_LEN(base, stride, loff, i);
+    unsigned h = name_hash(en, el) & (unsigned)(ix->cap - 1);
+    int dup = 0;
+    while (ix->slot[h]) {
+      int e = ix->slot[h] - 1;
+      if (name_eq(ENTRY_NAME(base, stride, noff, e), ENTRY_LEN(base, stride, loff, e), en, el)) { dup = 1; break; }
+      h = (h + 1) & (unsigned)(ix->cap - 1);
+    }
+    if (!dup) { ix->slot[h] = i + 1; ix->count++; }
+  }
+  if (!ix->cap) return -1;
+  unsigned h = name_hash(name, len) & (unsigned)(ix->cap - 1);
+  while (ix->slot[h]) {
+    int e = ix->slot[h] - 1;
+    if (name_eq(ENTRY_NAME(base, stride, noff, e), ENTRY_LEN(base, stride, loff, e), name, len)) return e;
+    h = (h + 1) & (unsigned)(ix->cap - 1);
+  }
+  return -1;
+}
+
+static struct name_index_t globals_ix, funcs_ix, types_ix, consts_ix;
+
+struct var_t* find_global(struct parser_t* p, const char* name, int len) {
+  int i = name_index_find(&globals_ix, (const char*)p->globals, sizeof(struct var_t), offsetof(struct var_t, name), offsetof(struct var_t, len), p->nglobals, name, len);
+  return i < 0 ? NULL : &p->globals[i];
 }
 
 static struct func_t* find_func(struct parser_t* p, const char* name, int len) {
-  for (int i = 0; i < p->nfuncs; i++) {
-    if (name_eq(p->funcs[i].name, p->funcs[i].len, name, len)) return &p->funcs[i];
-  }
-  return NULL;
+  int i = name_index_find(&funcs_ix, (const char*)p->funcs, sizeof(struct func_t), offsetof(struct func_t, name), offsetof(struct func_t, len), p->nfuncs, name, len);
+  return i < 0 ? NULL : &p->funcs[i];
 }
 
 static struct type_t* find_named_type(struct parser_t* p, const char* name, int len) {
-  for (int i = 0; i < p->ntypes; i++) {
-    if (name_eq(p->types[i].name, p->types[i].len, name, len)) return p->types[i].ty;
-  }
-  return NULL;
+  int i = name_index_find(&types_ix, (const char*)p->types, sizeof(struct named_type_t), offsetof(struct named_type_t, name), offsetof(struct named_type_t, len), p->ntypes, name, len);
+  return i < 0 ? NULL : p->types[i].ty;
 }
 
 static struct const_t* find_const(struct parser_t* p, const char* name, int len) {
-  for (int i = 0; i < p->nconsts; i++) {
-    if (name_eq(p->consts[i].name, p->consts[i].len, name, len)) return &p->consts[i];
-  }
-  return NULL;
+  int i = name_index_find(&consts_ix, (const char*)p->consts, sizeof(struct const_t), offsetof(struct const_t, name), offsetof(struct const_t, len), p->nconsts, name, len);
+  return i < 0 ? NULL : &p->consts[i];
 }
 
 int declare_var(struct parser_t* p, const char* name, int len, struct type_t* ty) {
@@ -3492,6 +3543,7 @@ static int jtrue(struct json_t* o, const char* key) {
 }
 
 //==== C types to nullC types ===========================================================
+// added this when i was sleepy check it later
 
 struct cmap_t {
   const char* name;     // a C typedef name or "struct X"
@@ -3500,6 +3552,14 @@ struct cmap_t {
 
 static struct cmap_t* cmap;
 static int ncmap, capcmap;
+static int* cmap_slot;          
+static int cmap_cap;
+
+static void cmap_put(int i) {
+  unsigned h = name_hash(cmap[i].name, (int)strlen(cmap[i].name)) & (unsigned)(cmap_cap - 1);
+  while (cmap_slot[h] && strcmp(cmap[cmap_slot[h] - 1].name, cmap[i].name) != 0) h = (h + 1) & (unsigned)(cmap_cap - 1);
+  cmap_slot[h] = i + 1;   
+}
 
 static void cmap_add(const char* name, struct type_t* ty) {
   if (ncmap == capcmap) {
@@ -3509,10 +3569,21 @@ static void cmap_add(const char* name, struct type_t* ty) {
   cmap[ncmap].name = strdup(name);
   cmap[ncmap].ty = ty;
   ncmap++;
+  if (2 * ncmap > cmap_cap) {   // grow the hash table and re-add everything, oldest first
+    free(cmap_slot);
+    cmap_cap = cmap_cap ? cmap_cap * 2 : 1024;
+    cmap_slot = calloc((size_t)cmap_cap, sizeof(int));
+    for (int i = 0; i < ncmap; i++) cmap_put(i);
+  } else cmap_put(ncmap - 1);
 }
 
 static struct cmap_t* cmap_find(const char* name) {
-  for (int i = ncmap - 1; i >= 0; i--) if (strcmp(cmap[i].name, name) == 0) return &cmap[i];
+  if (!cmap_cap) return NULL;
+  unsigned h = name_hash(name, (int)strlen(name)) & (unsigned)(cmap_cap - 1);
+  while (cmap_slot[h]) {
+    if (strcmp(cmap[cmap_slot[h] - 1].name, name) == 0) return &cmap[cmap_slot[h] - 1];
+    h = (h + 1) & (unsigned)(cmap_cap - 1);
+  }
   return NULL;
 }
 
@@ -4054,6 +4125,7 @@ static void import_c_header(struct parser_t* p, const char* header, int spos, in
   append_arg(cmd, sizeof cmd, "-Xclang");
   append_arg(cmd, sizeof cmd, "-ast-dump=json");
   append_arg(cmd, sizeof cmd, dir);
+  for (int i = 0; i < nfw_dirs; i++) append_arg(cmd, sizeof cmd, fw_dirs[i]);
   if (cflags) { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " %s", cflags); }
   append_arg(cmd, sizeof cmd, cfile);
   { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " > "); }
@@ -4078,6 +4150,7 @@ static void import_c_header(struct parser_t* p, const char* header, int spos, in
   append_arg(cmd, sizeof cmd, "-E");
   append_arg(cmd, sizeof cmd, "-dM");
   append_arg(cmd, sizeof cmd, dir);
+  for (int i = 0; i < nfw_dirs; i++) append_arg(cmd, sizeof cmd, fw_dirs[i]);
   if (cflags) { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " %s", cflags); }
   append_arg(cmd, sizeof cmd, cfile);
   { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " > "); }
@@ -4942,6 +5015,7 @@ static void usage(void) {
     "options:\n"
     "  -O0 -O1 -O2 -O3            optimization level (default -O2)\n"
     "  -lNAME -LDIR               link a C library, e.g. -lm or -lSDL2\n"
+    "  -framework NAME -FDIR      macOS: link a framework, e.g. -framework ApplicationServices\n"
     "  -keep-ll                   keep the generated .ll file next to the program\n"
     "  -debug                     stop with the file and line when a null pointer is used\n");
 }
@@ -5019,6 +5093,16 @@ int main(int argc, char** argv) {
     if (strcmp(a, "-keep-ll") == 0) { keep_ll = 1; continue; }
     if (a[0] == '-' && a[1] == 'O' && a[2] && !a[3]) { opt = a; continue; }
     if ((a[0] == '-' && (a[1] == 'l' || a[1] == 'L')) && nlibs < 64) { libs[nlibs++] = a; continue; }
+    if (strcmp(a, "-framework") == 0) {   // macOS: -framework Cocoa
+      if (i + 1 >= argc) { fprintf(stderr, "nullc: -framework needs a name, e.g. -framework ApplicationServices\n"); return 1; }
+      if (nlibs < 63) { libs[nlibs++] = a; libs[nlibs++] = argv[++i]; }
+      continue;
+    }
+    if (a[0] == '-' && a[1] == 'F' && a[2]) {   // macOS: -F/path/to/Frameworks
+      if (nlibs < 64) libs[nlibs++] = a;
+      if (nfw_dirs < 16) fw_dirs[nfw_dirs++] = a;
+      continue;
+    }
     if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(); return 0; }
     if (a[0] == '-') { fprintf(stderr, "nullc: unknown option '%s'\n", a); usage(); return 1; }
     if (input) { fprintf(stderr, "nullc: only one input file (use import for more)\n"); return 1; }
