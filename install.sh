@@ -28,15 +28,28 @@ if ! command -v clang >/dev/null 2>&1; then
   case "$(uname)" in
     Darwin) fail "clang is missing. Run:  xcode-select --install   then run this installer again." ;;
     *)
-      if   command -v apt-get >/dev/null 2>&1; then INSTALL="sudo apt-get install -y clang"
-      elif command -v dnf     >/dev/null 2>&1; then INSTALL="sudo dnf install -y clang"
-      elif command -v pacman  >/dev/null 2>&1; then INSTALL="sudo pacman -S --noconfirm clang"
-      elif command -v zypper  >/dev/null 2>&1; then INSTALL="sudo zypper install -y clang"
-      elif command -v apk     >/dev/null 2>&1; then INSTALL="sudo apk add clang"
+      # how to run as admin: already root, sudo, doas, or su (not every system has sudo)
+      if   [ "$(id -u)" = 0 ];              then AS_ROOT=""
+      elif command -v sudo >/dev/null 2>&1; then AS_ROOT="sudo"
+      elif command -v doas >/dev/null 2>&1; then AS_ROOT="doas"
+      elif command -v su   >/dev/null 2>&1; then AS_ROOT="su"
+      else fail "clang is missing and there is no sudo, doas or su to install it. Install clang yourself, then run this again."
+      fi
+
+      if   command -v apt-get >/dev/null 2>&1; then PKG="apt-get install -y clang"
+      elif command -v dnf     >/dev/null 2>&1; then PKG="dnf install -y clang"
+      elif command -v pacman  >/dev/null 2>&1; then PKG="pacman -S --noconfirm clang"
+      elif command -v zypper  >/dev/null 2>&1; then PKG="zypper install -y clang"
+      elif command -v apk     >/dev/null 2>&1; then PKG="apk add clang"
       else fail "clang is missing. Install it with your package manager, then run this again."
       fi
-      say "clang is missing, installing it: $INSTALL"
-      $INSTALL
+
+      say "clang is missing, installing it: ${AS_ROOT:+$AS_ROOT }$PKG"
+      if [ "$AS_ROOT" = "su" ]; then
+        su -c "$PKG"           # su takes the whole command as one string
+      else
+        $AS_ROOT $PKG
+      fi
       ;;
   esac
 fi
