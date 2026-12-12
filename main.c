@@ -1504,18 +1504,17 @@ static struct type_t* parse_array_suffix(struct parser_t* p, struct type_t* t) {
     //if (nd == 8) fail("too many array dimensions");
     //dims[nd++] = (int)p->curr.num_val;
 
-    long long size = 0;
-    if (p->curr.type == TOK_NUMBER) size = p->curr.num_val;
-    else if (p->curr.type == TOK_IDENT) {
-      struct const_t* c = find_const(p, p->curr.name, p->curr.len);   // const i32 N := 10;  i32 a[N];
-      if (!c || c->is_float || c->is_bool) fail("array size must be a number or an integer const");
-      size = c->val;
+    struct node_t* e = parse_expr(p);
+
+    if (e->type != NODE_NUM || e->fixed) {
+      report_at(e->pos, e->end, "use a number, a const, or math on them, e.g. [N * 2]", "array size must be known while compiling");
     }
-    if (size <= 0) fail("array size must be a positive number");
+
+    long long size = e->num_val;
+    if (size <= 0) report_at(e->pos, e->end, "use a size of 1 or more", "array size must be a positive number");
     if (nd == 8) fail("too many array dimensions");
     dims[nd++] = (int)size;
 
-    advance(p);
     expect(p, TOK_RBRACKET, "expected ']'");
   }
   if (nd > 0 && (t->kind == TY_VOID || !t->complete)) fail("array of an incomplete type");
