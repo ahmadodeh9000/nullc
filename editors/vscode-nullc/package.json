@@ -2,7 +2,7 @@
   "name": "nullc",
   "displayName": "nullC",
   "description": "nullC language support: highlighting, live compiler errors, snippets, and one-click run",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "publisher": "ahmadodeh9000",
   "license": "MIT",
   "icon": "images/icon.png",

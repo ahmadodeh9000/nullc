@@ -1,5 +1,8 @@
 # Changelog
 
+## 0.3.2
+- Logo and file icon with a transparent background
+
 ## 0.3.1
 - New nullC logo and file icon
 

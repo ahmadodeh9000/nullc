@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/logo.png" width="280" alt="nullC logo">
+  <img src="docs/logo.png" width="180" alt="nullC logo">
 </p>
 
 <h1 align="center">nullC</h1>
