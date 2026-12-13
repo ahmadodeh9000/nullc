@@ -2,55 +2,151 @@
   "name": "nullc",
   "displayName": "nullC",
   "description": "nullC language support: highlighting, live compiler errors, snippets, and one-click run",
-  "version": "0.2.3",
+  "version": "0.3.1",
   "publisher": "ahmadodeh9000",
   "license": "MIT",
   "icon": "images/icon.png",
-  "repository": { "type": "git", "url": "https://github.com/ahmadodeh9000/nullc" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ahmadodeh9000/nullc"
+  },
   "homepage": "https://github.com/ahmadodeh9000/nullc",
-  "bugs": { "url": "https://github.com/ahmadodeh9000/nullc/issues" },
-  "keywords": ["nullc", "nullC", "compiler", "systems programming", "c"],
-  "engines": { "vscode": "^1.75.0" },
-  "categories": ["Programming Languages", "Linters", "Snippets"],
+  "bugs": {
+    "url": "https://github.com/ahmadodeh9000/nullc/issues"
+  },
+  "keywords": [
+    "nullc",
+    "nullC",
+    "compiler",
+    "systems programming",
+    "c"
+  ],
+  "engines": {
+    "vscode": "^1.75.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Snippets"
+  ],
   "main": "./extension.js",
-  "activationEvents": ["onLanguage:nullc"],
+  "activationEvents": [
+    "onLanguage:nullc"
+  ],
   "contributes": {
     "languages": [
       {
         "id": "nullc",
-        "aliases": ["nullC", "nullc"],
-        "extensions": [".nc"],
+        "aliases": [
+          "nullC",
+          "nullc"
+        ],
+        "extensions": [
+          ".nc"
+        ],
         "configuration": "./language-configuration.json",
-        "icon": { "light": "./images/file.png", "dark": "./images/file.png" }
+        "icon": {
+          "light": "./images/file.png",
+          "dark": "./images/file.png"
+        }
       }
     ],
     "grammars": [
-      { "language": "nullc", "scopeName": "source.nullc", "path": "./syntaxes/nullc.tmLanguage.json" }
+      {
+        "language": "nullc",
+        "scopeName": "source.nullc",
+        "path": "./syntaxes/nullc.tmLanguage.json"
+      }
     ],
     "snippets": [
-      { "language": "nullc", "path": "./snippets/nullc.json" }
+      {
+        "language": "nullc",
+        "path": "./snippets/nullc.json"
+      }
     ],
     "commands": [
-      { "command": "nullc.run",   "title": "Run File",                "category": "nullC", "icon": "$(play)" },
-      { "command": "nullc.build", "title": "Build Executable",        "category": "nullC", "icon": "$(tools)" },
-      { "command": "nullc.check", "title": "Check File for Errors",   "category": "nullC" }
+      {
+        "command": "nullc.run",
+        "title": "Run File",
+        "category": "nullC",
+        "icon": "$(play)"
+      },
+      {
+        "command": "nullc.runDebug",
+        "title": "Run File with Null Checks (-debug)",
+        "category": "nullC",
+        "icon": "$(debug-alt)"
+      },
+      {
+        "command": "nullc.build",
+        "title": "Build Executable",
+        "category": "nullC",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "nullc.check",
+        "title": "Check File for Errors",
+        "category": "nullC"
+      }
     ],
     "menus": {
       "editor/title/run": [
-        { "command": "nullc.run", "when": "editorLangId == nullc", "group": "navigation@0" }
+        {
+          "command": "nullc.run",
+          "when": "editorLangId == nullc",
+          "group": "navigation@0"
+        },
+        {
+          "command": "nullc.runDebug",
+          "when": "editorLangId == nullc",
+          "group": "navigation@1"
+        }
       ],
       "editor/title": [
-        { "command": "nullc.build", "when": "editorLangId == nullc", "group": "navigation@1" }
+        {
+          "command": "nullc.build",
+          "when": "editorLangId == nullc",
+          "group": "navigation@1"
+        }
       ],
       "commandPalette": [
-        { "command": "nullc.run",   "when": "editorLangId == nullc" },
-        { "command": "nullc.build", "when": "editorLangId == nullc" },
-        { "command": "nullc.check", "when": "editorLangId == nullc" }
+        {
+          "command": "nullc.run",
+          "when": "editorLangId == nullc"
+        },
+        {
+          "command": "nullc.runDebug",
+          "when": "editorLangId == nullc"
+        },
+        {
+          "command": "nullc.build",
+          "when": "editorLangId == nullc"
+        },
+        {
+          "command": "nullc.check",
+          "when": "editorLangId == nullc"
+        }
       ]
     },
     "keybindings": [
-      { "command": "nullc.run",   "key": "ctrl+alt+r", "mac": "cmd+alt+r", "when": "editorLangId == nullc" },
-      { "command": "nullc.build", "key": "ctrl+alt+b", "mac": "cmd+alt+b", "when": "editorLangId == nullc" }
+      {
+        "command": "nullc.run",
+        "key": "ctrl+alt+r",
+        "mac": "cmd+alt+r",
+        "when": "editorLangId == nullc"
+      },
+      {
+        "command": "nullc.runDebug",
+        "key": "ctrl+alt+shift+r",
+        "mac": "cmd+alt+shift+r",
+        "when": "editorLangId == nullc"
+      },
+      {
+        "command": "nullc.build",
+        "key": "ctrl+alt+b",
+        "mac": "cmd+alt+b",
+        "when": "editorLangId == nullc"
+      }
     ],
     "configuration": {
       "title": "nullC",

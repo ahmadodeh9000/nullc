@@ -124,6 +124,53 @@
       "\t$0",
       "}"
     ],
-    "description": "Check a pointer for null"
+    "description": "Check a pointer for null the classic way (see also: orreturn, orexit, orblock)"
+  },
+  "non-null or return": {
+    "prefix": "orreturn",
+    "body": [
+      "${1:Type}! ${2:name} := ${3:pointer} ?? return${4: ${5:value}};",
+      "$0"
+    ],
+    "description": "A never-null pointer; leave the function if the value is null"
+  },
+  "non-null or exit": {
+    "prefix": "orexit",
+    "body": [
+      "${1:Type}! ${2:name} := ${3:pointer} ?? exit(${4:1});",
+      "$0"
+    ],
+    "description": "A never-null pointer; stop the program if the value is null"
+  },
+  "non-null or block": {
+    "prefix": "orblock",
+    "body": [
+      "${1:Type}! ${2:name} := ${3:pointer} ?? {",
+      "\t${4:println(\"${3:pointer} is null\");}",
+      "\t${5:return;}",
+      "};",
+      "$0"
+    ],
+    "description": "A never-null pointer; run a block (that must leave) if the value is null"
+  },
+  "non-null malloc": {
+    "prefix": "newnn",
+    "body": [
+      "${1:Type}! ${2:name} := malloc(sizeof(${1:Type})) ?? exit(1);",
+      "$0"
+    ],
+    "description": "malloc that can never give you null"
+  },
+  "walk a linked list": {
+    "prefix": "walk",
+    "body": [
+      "${1:Node}* ${2:cur} := ${3:head};",
+      "while (true) {",
+      "\t${1:Node}! ${4:n} := ${2:cur} ?? break;",
+      "\t$0",
+      "\t${2:cur} := ${4:n}->${5:next};",
+      "}"
+    ],
+    "description": "Visit every node of a linked list, with a never-null node inside the loop"
   }
 }

@@ -1,7 +1,8 @@
 // nullC for VS Code
 //  - checks .nc files with `nullc -check` on open, on save, and while you type,
 //    and shows every compiler error in the editor and the Problems panel
-//  - "Run File" (play button, Cmd/Ctrl+Alt+R) and "Build Executable" (Cmd/Ctrl+Alt+B)
+//  - "Run File" (play button, Cmd/Ctrl+Alt+R), "Run File with Null Checks" (Cmd/Ctrl+Alt+Shift+R)
+//    and "Build Executable" (Cmd/Ctrl+Alt+B)
 const vscode = require('vscode');
 const { execFile } = require('child_process');
 const path = require('path');
@@ -136,6 +137,10 @@ function activate(context) {
     vscode.commands.registerCommand('nullc.run', () => inTerminal(file => {
       const args = (config().get('runArgs') || '').trim();
       return `${call}${quote(compiler())} run ${quote(path.basename(file))}${args ? ' ' + args : ''}`;
+    })),
+    vscode.commands.registerCommand('nullc.runDebug', () => inTerminal(file => {
+      const args = (config().get('runArgs') || '').trim();
+      return `${call}${quote(compiler())} run -debug ${quote(path.basename(file))}${args ? ' ' + args : ''}`;
     })),
     vscode.commands.registerCommand('nullc.build', () => inTerminal(file => {
       const name = path.basename(file, '.nc') + (process.platform === 'win32' ? '.exe' : '');

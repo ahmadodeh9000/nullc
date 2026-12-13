@@ -7,8 +7,10 @@ Language support for [nullC](https://github.com/ahmadodeh9000/nullc): a small, f
 - **Syntax highlighting** for `.nc` files
 - **Errors as you type:** compiler errors are underlined in the editor and listed in the Problems panel, with the compiler's `help:` hint
 - **Run with one click:** the ▶ button in the editor's top right, or `Cmd+Alt+R` (macOS) / `Ctrl+Alt+R` (Windows, Linux)
+- **Run with null checks:** from the ▶ button's menu, or `Cmd+Alt+Shift+R` / `Ctrl+Alt+Shift+R`. Runs `nullc run -debug`, so a null pointer stops the program with its file and line instead of a crash
 - **Build an executable:** the 🔧 button, or `Cmd+Alt+B` / `Ctrl+Alt+B`
 - **Snippets:** type `main`, `fn`, `for`, `while`, `if`, `struct`, `enum`, `import`, `printf` or `malloc`, then press Tab
+- **Null-safety snippets:** `orreturn`, `orexit`, `orblock`, `newnn` (malloc that never gives null) and `walk` (loop over a linked list)
 
 ## Requirements
 

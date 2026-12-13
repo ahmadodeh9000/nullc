@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1
+- New nullC logo and file icon
+
+## 0.3.0
+- Highlighting for `??` and never-null pointer types (`Node!`)
+- New command: Run File with Null Checks (`nullc run -debug`), in the ▶ menu and on Cmd/Ctrl+Alt+Shift+R
+- Snippets: orreturn, orexit, orblock, newnn, walk
+
 ## 0.2.3
 - Highlighting for const, true, false and null
 - Snippets: const, loop (while true), ifnull
