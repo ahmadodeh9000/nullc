@@ -3,7 +3,7 @@
 
 
 /**
- * TODO: 1) maybe add defer keyword next week
+ * TODO: 1) maybe add defer keyword next week (done)
  *       2) and start writing nullc.nc so i can finally bootstrap ig
  */
 
@@ -61,6 +61,7 @@ enum token_type_t{
   TOK_NULL,
 
   TOK_CONST,
+  TOK_DEFER,
 
   TOK_IDENT,
 
@@ -279,7 +280,11 @@ static void suggest_try(struct suggest_t* s, const char* name, int len) {
   if (len == 0) return;
   int d = edit_distance(s->want, s->wlen, name, len);
   int limit = s->wlen <= 3 ? 1 : s->wlen <= 6 ? 2 : 3;
-  if (d > 0 && d <= limit && d < s->dist) {
+  if (d <= 0 || d > limit) return;
+  int better = d < s->dist                                   // closer
+            || (d == s->dist && len < s->blen)               // tie: shorter wins
+            || (d == s->dist && len == s->blen && memcmp(name, s->best, len) < 0);   // still tied: alphabetical
+  if (better) {
     s->best = name;
     s->blen = len;
     s->dist = d;
@@ -333,6 +338,7 @@ static const struct keyword_t keywords[] = {
   {"void",TOK_VOID},
   {"for",TOK_FOR},
   {"break",TOK_BREAK},
+  {"defer",TOK_DEFER},
   {"continue",TOK_CONTINUE},
   {"struct",TOK_STRUCT},
   {"enum",TOK_ENUM},
@@ -1098,6 +1104,8 @@ struct parser_t {
   int nvars;
   int depth;
   int loop_depth;
+  int in_defer;          // inside a defer: no return, and no break/continue out of it
+  int defer_loop_base;   // loop_depth where the current defer started
   struct var_t globals[MAX_GLOBALS];
   int nglobals;
   struct func_t funcs[MAX_FUNCS];
@@ -1300,6 +1308,7 @@ enum node_type_t {
   NODE_FOR,
   NODE_BREAK,
   NODE_CONTINUE,
+  NODE_DEFER,      // defer stmt : left = the statement to run when the block ends
   NODE_COALESCE,   // a ?? b : cond = a, then = fallback value, els = fallback statement
   NODE_FNUM,
 };
@@ -2465,6 +2474,7 @@ static struct node_t* parse_coalesce(struct parser_t* p, struct node_t* left) {
   n->ty = res;
 
   if (p->curr.type == TOK_RET) {
+    if (p->in_defer) fail("cannot return from inside a defer");
     advance(p);
     struct node_t* val = NULL;
     if (p->curr.type != TOK_SEMI && p->curr.type != TOK_RPAREN && p->curr.type != TOK_COMMA) {
@@ -2476,6 +2486,7 @@ static struct node_t* parse_coalesce(struct parser_t* p, struct node_t* left) {
   }
   else if (p->curr.type == TOK_BREAK || p->curr.type == TOK_CONTINUE) {
     if (p->loop_depth == 0) fail("break/continue outside of a loop");
+    if (p->in_defer && p->loop_depth <= p->defer_loop_base) fail("cannot break or continue out of a defer");
     n->els = new_bin(NULL, NULL, p->curr.type == TOK_BREAK ? NODE_BREAK : NODE_CONTINUE);
     advance(p);
   }
@@ -2792,7 +2803,26 @@ static struct node_t* parse_stmt(struct parser_t* p) {
     return n;
   }
 
+  if (p->curr.type == TOK_DEFER) {   // defer free(p);  runs when the block ends, last one first
+    advance(p);
+
+    if (is_type_start(p)) 
+      fail("declare variables before the defer, not inside it");
+
+    int saved_in = p->in_defer, saved_base = p->defer_loop_base;
+    p->in_defer = 1;
+    p->defer_loop_base = p->loop_depth;
+
+    struct node_t* body = parse_stmt(p);
+    p->in_defer = saved_in;
+    p->defer_loop_base = saved_base;
+
+    if (!body) fail("defer needs a statement, e.g. defer free(p);");
+    return new_bin(body, NULL, NODE_DEFER);
+  }
+
   if (p->curr.type == TOK_RET) {
+    if (p->in_defer) fail("cannot return from inside a defer");
     advance(p);
     if (p->curr.type == TOK_SEMI) {
       if (p->cur_ret->kind != TY_VOID) fail("this function must return a value");
@@ -2851,6 +2881,7 @@ static struct node_t* parse_stmt(struct parser_t* p) {
   if (p->curr.type == TOK_BREAK || p->curr.type == TOK_CONTINUE) {
     enum node_type_t t = p->curr.type == TOK_BREAK ? NODE_BREAK : NODE_CONTINUE;
     if (p->loop_depth == 0) fail("break/continue outside of a loop");
+    if (p->in_defer && p->loop_depth <= p->defer_loop_base) fail("cannot break or continue out of a defer");
     advance(p);
     expect(p,TOK_SEMI,"expected ';'");
     return new_bin(NULL, NULL, t);
@@ -4763,11 +4794,36 @@ static void ll_assign(struct node_t* s) {
   out("  store %s %s, ptr %s\n", lt(t), v, addr);
 }
 
+
+static struct node_t* ll_defers[256];
+static int ll_ndefers;
+static int ll_loop_defers[256];   
+
 static void ll_loop_push(char* brk, char* cont) {
   if (ll_nloops == 256) { fprintf(stderr, "nullc: loops nested too deep\n"); exit(1); }
   ll_break_to[ll_nloops] = brk;
   ll_continue_to[ll_nloops] = cont;
+  ll_loop_defers[ll_nloops] = ll_ndefers;
   ll_nloops++;
+}
+
+static void ll_stmt(struct node_t* s);
+
+
+static void ll_run_defers(int base) {
+  int n = ll_ndefers;
+  for (int i = n - 1; i >= base; i--) {
+    ll_stmt(ll_defers[i]);
+    ll_ndefers = n;   
+  }
+}
+
+
+static void ll_scope(struct node_t* s) {
+  int base = ll_ndefers;
+  ll_stmt(s);
+  if (!ll_term) ll_run_defers(base);
+  ll_ndefers = base;
 }
 
 static void ll_stmt(struct node_t* s) {
@@ -4786,8 +4842,17 @@ static void ll_stmt(struct node_t* s) {
       ll_call(s);
       return;
 
-    case NODE_BLOCK:
+    case NODE_BLOCK: {
+      int base = ll_ndefers;
       ll_stmt_list(s->left);
+      if (!ll_term) ll_run_defers(base);
+      ll_ndefers = base;
+      return;
+    }
+
+    case NODE_DEFER:
+      if (ll_ndefers == 256) { fprintf(stderr, "nullc: too many defers in one function\n"); exit(1); } // idk if it should be 256
+      ll_defers[ll_ndefers++] = s->left;
       return;
 
     case NODE_IF: {
@@ -4797,10 +4862,10 @@ static void ll_stmt(struct node_t* s) {
       char* end = ll_new_label();
       out("  br i1 %s, label %%%s, label %%%s\n", c, then, els);
       ll_start_block(then);
-      ll_stmt(s->then);
+      ll_scope(s->then);
       if (!ll_term) out("  br label %%%s\n", end);
       ll_start_block(els);
-      if (s->els) ll_stmt(s->els);
+      if (s->els) ll_scope(s->els);
       if (!ll_term) out("  br label %%%s\n", end);
       ll_start_block(end);
       return;
@@ -4816,7 +4881,7 @@ static void ll_stmt(struct node_t* s) {
       out("  br i1 %s, label %%%s, label %%%s\n", c, body, end);
       ll_start_block(body);
       ll_loop_push(end, cond);
-      ll_stmt(s->stmts);
+      ll_scope(s->stmts);
       ll_nloops--;
       if (!ll_term) out("  br label %%%s\n", cond);
       ll_start_block(end);
@@ -4839,7 +4904,7 @@ static void ll_stmt(struct node_t* s) {
       }
       ll_start_block(body);
       ll_loop_push(end, step);
-      ll_stmt(s->fbody);
+      ll_scope(s->fbody);
       ll_nloops--;
       if (!ll_term) out("  br label %%%s\n", step);
       ll_start_block(step);
@@ -4850,20 +4915,24 @@ static void ll_stmt(struct node_t* s) {
     }
 
     case NODE_BREAK:
+      ll_run_defers(ll_loop_defers[ll_nloops - 1]);
       out("  br label %%%s\n", ll_break_to[ll_nloops - 1]);
       ll_term = 1;
       return;
 
     case NODE_CONTINUE:
+      ll_run_defers(ll_loop_defers[ll_nloops - 1]);
       out("  br label %%%s\n", ll_continue_to[ll_nloops - 1]);
       ll_term = 1;
       return;
 
     case NODE_RET: {
       if (!s->left) {
+        ll_run_defers(0);
         out("  ret void\n");
       } else {
-        char* v = ll_val(s->left, ll_ret);
+        char* v = ll_val(s->left, ll_ret);   // the value first, then the defers (return p->x; with defer free(p);)
+        ll_run_defers(0);
         out("  ret %s %s\n", lt(ll_ret), v);
       }
       ll_term = 1;
@@ -4880,6 +4949,7 @@ static void ll_func(struct node_t* f) {
   ll_ret = f->fret;
   ll_tmp = 0;
   ll_nloops = 0;
+  ll_ndefers = 0;
 
   char params[1024];
   params[0] = '\0';
