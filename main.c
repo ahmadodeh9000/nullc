@@ -8,6 +8,9 @@
  *       3) after 10 hours with no sleep now we need to polish and start the fucking bootstrap but i need to make some cool shit first
  */
 
+#if !defined(_WIN32) && !defined(__APPLE__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE   // strdup, realpath, popen... also under -std=c11 on Linux
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -121,8 +124,9 @@ enum token_type_t{
 
   TOK_BAND_ASSIGN,    // &=
   TOK_BOR_ASSIGN,     // |=
-  TOK_BXOR_ASSIGN,    // ^=
-  TOK_BNOT_ASSIGN,    // ~=
+  TOK_SHL_ASSIGN,     // <<=
+  TOK_SHR_ASSIGN,     // >>=
+  TOK_BXOR_ASSIGN,    // ^=   (keep it last: the parser checks PLUS_ASSIGN..BXOR_ASSIGN)
   TOK_INC,
   TOK_DEC,
 
@@ -507,6 +511,15 @@ static int lex_escape(struct lexer_t* lx) {
 }
 
 static struct token_t next_token(struct lexer_t* lx) {
+    for (;;) {   // spaces and comments: a loop, not one recursive call per character (3M spaces blew the stack)
+      char k = lx->src[lx->curr_pos];
+      if (isspace_(k)) { if (k == '\n') lx->line++; lx->curr_pos++; continue; }
+      if (k == '#' || (k == '/' && lx->src[lx->curr_pos + 1] == '/')) {
+        while (lx->src[lx->curr_pos] != '\n' && lx->src[lx->curr_pos] != '\0') lx->curr_pos++;
+        continue;
+      }
+      break;
+    }
     struct token_t tok = {0}; 
     char c = lx->src[lx->curr_pos];
     err_line = lx->line;
@@ -807,11 +820,7 @@ static struct token_t next_token(struct lexer_t* lx) {
     
     if (c == '~') {
       
-      if (lx->src[lx->curr_pos + 1] == '=') {
-        lx->curr_pos += 2;
-        tok.type = TOK_BNOT_ASSIGN;
-        return tok;
-      }
+
 
       tok.type = TOK_BNOT;
       lx->curr_pos++;
@@ -839,6 +848,7 @@ static struct token_t next_token(struct lexer_t* lx) {
       }
 
       else if (lx->src[lx->curr_pos + 1] == '<') {
+        if (lx->src[lx->curr_pos + 2] == '=') { tok.type = TOK_SHL_ASSIGN; lx->curr_pos += 3; return tok; }
         tok.type = TOK_BLSHIFT;
         lx->curr_pos += 2;
         return tok;
@@ -859,6 +869,7 @@ static struct token_t next_token(struct lexer_t* lx) {
       }
 
       else if (lx->src[lx->curr_pos + 1] == '>') {
+        if (lx->src[lx->curr_pos + 2] == '=') { tok.type = TOK_SHR_ASSIGN; lx->curr_pos += 3; return tok; }
         tok.type = TOK_BRSHIFT;
         lx->curr_pos += 2;
         return tok;
@@ -1019,6 +1030,11 @@ static struct token_t next_token(struct lexer_t* lx) {
 // a token plus where it ends
 static struct token_t lex_token(struct lexer_t* lx) {
   struct token_t t = next_token(lx);
+  if ((t.type == TOK_NUMBER || t.type == TOK_FLOAT) && (my_isalpha(lx->src[lx->curr_pos]) || isnumber_(lx->src[lx->curr_pos]))) {
+    int e = lx->curr_pos;
+    while (my_isalpha(lx->src[e]) || isnumber_(lx->src[e])) e++;
+    report_at(t.pos, e, "a name can't start with a digit, and a number can't have letters in it", "'%.*s' is not a number", e - t.pos, lx->src + t.pos);
+  }
   t.end = lx->curr_pos;
   if (t.end <= t.pos) t.end = t.pos + 1;
   err_pos = t.pos;
@@ -1235,6 +1251,7 @@ struct parser_t {
   int nconsts;
   const char* imports[MAX_IMPORTS];
   int nimports;
+  const char* import_keys[MAX_IMPORTS];   // each import's real path: "./a.nc" and "a.nc" are one file
   const char* cur_path;
 
   struct node_t* prog_head;
@@ -1973,6 +1990,24 @@ static struct node_t* new_cmp(struct node_t* l, struct node_t* r, enum node_type
       char* a = type_name(l->ty); char* b = type_name(r->ty);
       report_at(l->pos, r->end, "pointers compare only with the same pointer type, void*, or 0", "type mismatch in comparison: '%s' vs '%s'", a, b);
     }
+  } else if (is_lit(l) && is_lit(r)) {   // 705032704 == 5000000000: decide it now, not in 32 bits
+    int un = l->big || r->big;
+    unsigned long long ua = (unsigned long long)l->num_val, ub = (unsigned long long)r->num_val;
+    long long a = l->num_val, b = r->num_val;
+    int v = 0;
+    switch (t) {
+      case NODE_EQ: v = a == b; break;
+      case NODE_NE: v = a != b; break;
+      case NODE_LT: v = un ? ua < ub : a < b; break;
+      case NODE_LE: v = un ? ua <= ub : a <= b; break;
+      case NODE_GT: v = un ? ua > ub : a > b; break;
+      default:      v = un ? ua >= ub : a >= b; break;
+    }
+    struct node_t* k = new_num(v);
+    k->ty = ty_bool;
+    k->fixed = 1;
+    k->pos = l->pos; k->end = r->end;
+    return k;
   } else if (is_lit(l) && !is_lit(r)) {
     check_lit_node(l, r->ty);
   } else if (is_lit(r) && !is_lit(l)) {
@@ -2437,6 +2472,11 @@ static struct node_t* parse_unary(struct parser_t* p) {
   if (p->curr.type == TOK_MINUS) {
     advance(p);
     struct node_t* child = parse_factor(p);
+    if (child->type == NODE_NUM && child->big && (unsigned long long)child->num_val == 0x8000000000000000ULL) {
+      struct node_t* m = new_num((long long)0x8000000000000000ULL);   // -9223372036854775808: the smallest i64
+      m->pos = child->pos - 1; m->end = child->end;
+      return m;
+    }
     return new_arith(child, NULL, NODE_NEG);
   }
 
@@ -2520,7 +2560,7 @@ static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* targ
 
   if (op != TOK_PLUS_ASSIGN && op != TOK_MINUS_ASSIGN && op != TOK_STAR_ASSIGN &&
       op != TOK_SLASH_ASSIGN && op != TOK_PERCENT_ASSIGN && op != TOK_BAND_ASSIGN &&
-      op != TOK_BOR_ASSIGN && op != TOK_BXOR_ASSIGN) {
+      op != TOK_BOR_ASSIGN && op != TOK_BXOR_ASSIGN && op != TOK_SHL_ASSIGN && op != TOK_SHR_ASSIGN) {
     report("expected ':='\n");
   }
 
@@ -2535,6 +2575,8 @@ static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* targ
     case TOK_PERCENT_ASSIGN: return new_arith(target, r, NODE_MOD);
     case TOK_BAND_ASSIGN:    return new_arith(target, r, NODE_BAND);
     case TOK_BOR_ASSIGN:     return new_arith(target, r, NODE_BOR);
+    case TOK_SHL_ASSIGN:     return new_arith(target, r, NODE_SLL);
+    case TOK_SHR_ASSIGN:     return new_arith(target, r, NODE_SRA);
     default:                 return new_arith(target, r, NODE_BXOR);
   }
 }
@@ -2547,9 +2589,26 @@ static char* src_where(int pos) {
 }
 
 // can this value never be null? (a T!, an &address, or a "string")
+// &x, &arr[i], &s.f are never null; &p[i] and &p->f only when p isn't
+static int addr_nonnull(struct node_t* v) {
+  switch (v->type) {
+    case NODE_VAR: case NODE_GVAR: case NODE_STR: return 1;
+    case NODE_MEMBER: return addr_nonnull(v->mbase);
+    case NODE_DEREF: return is_nonnull(v->left);
+    default: return 0;
+  }
+}
+
+// this fucked me so bad
 static int is_nonnull(struct node_t* v) {
   if (v->ty->kind == TY_PTR && v->ty->nonnull) return 1;
-  return v->type == NODE_ADDR || v->type == NODE_STR;
+  if (v->type == NODE_STR) return 1;
+  if (v->type == NODE_ADDR) return addr_nonnull(v->left);
+  if ((v->type == NODE_ADD || v->type == NODE_SUB) && v->ty->kind == TY_PTR) {   // p + i: as non-null as p
+    struct node_t* ptr = v->left->ty->kind == TY_PTR ? v->left : v->right;
+    return ptr && ptr->ty->kind == TY_PTR && is_nonnull(ptr);
+  }
+  return 0;
 }
 
 // a T! only takes values that can never be null
@@ -3169,13 +3228,23 @@ static struct node_t* parse_stmt(struct parser_t* p) {
 //==== top level =====================================================================
 
 // does this statement contain a break that leaves the loop it is in (not an inner one)?
+// (expressions count too: i32* q := p ?? break; leaves the loop when p is null)
 static int has_break(struct node_t* s) {
   if (!s) return 0;
   switch (s->type) {
     case NODE_BREAK: return 1;
+    case NODE_WHL: case NODE_FOR: return 0;   // loops: their breaks are their own
+    case NODE_DEFER: case NODE_FUNC: case NODE_CONTINUE: return 0;
+    case NODE_NUM: case NODE_FNUM: case NODE_VAR: case NODE_GVAR: case NODE_STR: case NODE_FUNCREF: return 0;
     case NODE_BLOCK: for (struct node_t* c = s->left; c; c = c->next) if (has_break(c)) return 1; return 0;
-    case NODE_IF: return has_break(s->then) || has_break(s->els);
-    default: return 0;   // loops: their breaks are their own
+    case NODE_IF: case NODE_COALESCE: return has_break(s->cond) || has_break(s->then) || has_break(s->els);
+    case NODE_CALL: for (struct node_t* a = s->args; a; a = a->next) if (has_break(a)) return 1; return 0;
+    case NODE_CALLPTR:
+      if (has_break(s->callee)) return 1;
+      for (struct node_t* a = s->args; a; a = a->next) if (has_break(a)) return 1;
+      return 0;
+    case NODE_MEMBER: return has_break(s->mbase);
+    default: return has_break(s->left) || has_break(s->right);   // operators, assignments, return, casts
   }
 }
 
@@ -3521,6 +3590,17 @@ static int resolve_import(struct parser_t* p, const char* rel, char* out, int ca
 
 static void import_c_header(struct parser_t* p, const char* header, int spos, int send);
 
+// the one true spelling of a path, so a file is never read twice under two names
+static const char* canon_path(const char* path) {
+  char real[4096];
+#ifdef _WIN32
+  if (_fullpath(real, path, sizeof real)) return strdup(real);
+#else
+  if (realpath(path, real)) return strdup(real);
+#endif
+  return strdup(path);
+}
+
 static void parse_import(struct parser_t* p) {
   advance(p);
   if (p->curr.type != TOK_STRING) fail("expected a file name string after import");
@@ -3543,10 +3623,12 @@ static void parse_import(struct parser_t* p) {
 
   int found = resolve_import(p, rel, path, sizeof path, tried, sizeof tried);
 
+  const char* key = found ? canon_path(path) : strdup(path);
   for (int i = 0; i < p->nimports; i++) {
-    if (strcmp(p->imports[i], path) == 0) return;   // each file once
+    if (p->import_keys[i] && strcmp(p->import_keys[i], key) == 0) return;   // each file once, however it's spelled
   }
   if (p->nimports == MAX_IMPORTS) fail("too many imports");
+  p->import_keys[p->nimports] = key;
   p->imports[p->nimports++] = strdup(path);
 
   char* src = found ? read_file(path) : NULL;
@@ -3667,45 +3749,17 @@ static void parse_top_lvl(struct parser_t* p) {
         expect(p,TOK_SEMI,"expected ';'");
         return;
       }
-      int sign = 1;
-      if (p->curr.type == TOK_MINUS) {sign = -1;advance(p);}
-
-      struct const_t* c = p->curr.type == TOK_IDENT ? find_const(p, p->curr.name, p->curr.len) : NULL;
-      if (c) {                                         // i32 speed := WIDTH;
-        if (c->is_bool) {
-          if (ty != ty_bool || sign < 0) report_help("a bool const only goes in a 'bool'", "type mismatch: expected '%s', found 'bool'", type_name(ty));
-          g->init = c->val;
-        } else if (c->is_float || ty->kind == TY_FLOAT) {
-          if (ty->kind != TY_FLOAT) report_help(fmt_msg("cast it inside a function, or make this a float"), "type mismatch: expected '%s', found a float const", type_name(ty));
-          g->finit = sign * (c->is_float ? c->fval : (double)c->val);
-        } else {
-          check_lit(sign * c->val, ty);
-          g->init = sign * c->val;
-        }
-        advance(p);
-        expect(p,TOK_SEMI,"expected ';'");
-        return;
+      // any constant expression: 42, -1, WIDTH * 2, (1 << 10) - 1, 2.5 / 4.0
+      struct node_t* v = parse_expr(p);
+      if (v->type != NODE_NUM && v->type != NODE_FNUM) {
+        report_at(v->pos, v->end, "use numbers and consts only; set it inside main if it needs variables or calls",
+                  "a global's value must be known while compiling");
       }
-
-      if (p->curr.type == TOK_FLOAT || (ty->kind == TY_FLOAT && p->curr.type == TOK_NUMBER)) {
-        if (ty->kind != TY_FLOAT) fail("type mismatch, a float needs a float variable");
-        g->finit = sign * (p->curr.type == TOK_FLOAT ? p->curr.fval : (double)p->curr.num_val);
-        advance(p);
-        expect(p,TOK_SEMI,"expected ';'");
-        return;
-      }
-      if (p->curr.type != TOK_NUMBER) fail("global initializer must be a constant");
-      if (p->curr.big) {
-        if (sign < 0 || ty != ty_u64) report_help("only 'u64' holds numbers above 9223372036854775807", "literal does not fit in '%s'", type_name(ty));
-      } else {
-        check_lit(sign * p->curr.num_val, ty);
-      }
-      g->init = sign * p->curr.num_val;
-      advance(p);
-      enum token_type_t k = p->curr.type;
-      if (k == TOK_PLUS || k == TOK_MINUS || k == TOK_STAR || k == TOK_SLASH || k == TOK_PERCENT ||
-          k == TOK_BAND || k == TOK_BOR || k == TOK_BXOR || k == TOK_BLSHIFT || k == TOK_BRSHIFT || k == TOK_LPAREN) {
-        fail("global initializer must be a constant");
+      if (ty->kind == TY_FLOAT) g->finit = v->type == NODE_FNUM ? v->fnum : (double)v->num_val;
+      else {
+        if (v->type == NODE_FNUM) report_at(v->pos, v->end, "cast it inside a function, or make this a float", "type mismatch: expected '%s', found a float", type_name(ty));
+        check_assign(ty, v);
+        g->init = v->num_val;
       }
     }
   }
@@ -3837,6 +3891,7 @@ static struct json_t* json_value(struct jreader_t* r) {
   v->type = J_NUM;
   char* end;
   v->num = strtod(r->s + r->pos, &end);
+  if (end == r->s + r->pos) { v->type = J_NULL; r->pos++; return v; }   // not JSON here: skip it, never loop
   r->pos = end - r->s;
   return v;
 }
@@ -5753,6 +5808,7 @@ static int cm_probe(struct parser_t* p, struct cm_text_t* t, struct cmacro_use_t
   else {
     // not a value: maybe a statement, like do { ... } while (0)
     f = fopen(cfile, "wb");
+    if (!f) report_at(pos, call_end, NULL, "cannot write a temporary file");
     for (int i = 0; i < nwrap_headers; i++) fprintf(f, "#include \"%s\"\n", wrap_headers[i]);
     fprintf(f, "void __nullc_ps(%s) { %s; }\n", t->nvals ? t->plist_probe : "void", t->inv_probe);
     fclose(f);
@@ -6947,11 +7003,13 @@ char* read_file(const char* path) {
   if (!f) return NULL;
 
   fseek(f,0,SEEK_END);
-  int size = ftell(f);
+  long size = ftell(f);
   rewind(f);
+  if (size < 0) { fclose(f); return NULL; }
 
-  char* buf = malloc(size + 1);
-  int n = fread(buf,1,size,f);
+  char* buf = malloc((size_t)size + 1);
+  if (!buf) { fclose(f); return NULL; }
+  size_t n = fread(buf,1,(size_t)size,f);
   buf[n] = '\0';
   fclose(f);
 
@@ -7104,6 +7162,7 @@ int main(int argc, char** argv) {
 
   static struct parser_t p;
   p.cur_ret = ty_int;
+  p.import_keys[p.nimports] = canon_path(input);   // so importing the main file from itself is a no-op
   p.imports[p.nimports++] = input;
   char* src = read_file(input);
   if (!src) {

@@ -14,4 +14,4 @@ a.out
 # editor / OS junk
 .DS_Store
 .vscode/
-*.swp
+*.swp*.orig
