@@ -5,6 +5,7 @@
 /**
  * TODO: 1) maybe add defer keyword next week (done)
  *       2) and start writing nullc.nc so i can finally bootstrap ig
+ *       3) idk what else to do honestly, but i need to add function pointers
  */
 
 #include <stdio.h>
@@ -1063,9 +1064,12 @@ struct func_t {
   int len;
   struct type_t* ret;
   int nparams;
-  struct type_t* params[8];
+  struct type_t* params[32];
   int variadic;
   int is_extern;
+  int wrap;             // C function nullC can't call directly (struct by value, static inline): call a generated C helper
+  int sret;             // the helper returns the struct through a pointer (its first argument)
+  const char* wrap_def; // the helper's C code
   int defined;
   int used;
   int pos, end;     // where it was first declared
@@ -1321,6 +1325,7 @@ struct node_t {
   int big;          // a literal above 2^63-1 (only fits u64)
   int fixed;        // for true , false and null
   const char* where; // "file.nc:12", for runtime error messages
+  int sret_off;      // a call that returns a struct: the hidden local it lands in
   union {
     long long num_val;    // when type = node num
     double fnum;          // when type = node fnum
@@ -1836,7 +1841,7 @@ static struct node_t* parse_args(struct parser_t* p, int* args) {
     }
   }
   expect(p,TOK_RPAREN,"expected ')'");
-  if (*args > 16) fail("too many args (max 16)");
+  if (*args > 32) fail("too many args (max 32)");
   return head;
 }
 
@@ -1873,6 +1878,10 @@ static struct node_t* make_call(struct parser_t* p, const char* name, int len, s
   node->nargs = nargs;
   node->cfunc = f;
   node->ty    = f->ret;
+  if (f->sret) {   // the struct result needs a place to land
+    node->sret_off = declare_var(p, "", 0, f->ret);
+    p->vars[p->nvars - 1].dead = 1;
+  }
   f->used = 1;
   return node;
 }
@@ -2938,7 +2947,7 @@ static void parse_func_rest(struct parser_t* p, const char* tname , int tlen, st
   p->depth = 1;
   int nparams = 0;
   int variadic = 0;
-  struct type_t* ptypes[8];
+  struct type_t* ptypes[32];
 
   if (p->curr.type != TOK_RPAREN) {
     for (;;) {
@@ -2952,7 +2961,7 @@ static void parse_func_rest(struct parser_t* p, const char* tname , int tlen, st
       if (ty->kind == TY_VOID && nparams == 0 && p->curr.type == TOK_RPAREN) break;   // f(void)
       check_object_type(ty);
       if (ty->kind == TY_STRUCT) fail("pass structs by pointer");
-      if (nparams == 8) fail("too many params (max 8)");
+      if (nparams == 32) fail("too many params (max 32)");
       ptypes[nparams] = ty;
       if (p->curr.type == TOK_IDENT) {
         declare_var(p, p->curr.name, p->curr.len, ty);   // the PARAMETER's name
@@ -3884,11 +3893,16 @@ static void c_enum(struct parser_t* p, struct json_t* d) {
   }
 }
 
+// a parameter or return type we can write in the C helper as "<type> <name>"
+static int c_simple_spelling(const char* q) {
+  return q && !strchr(q, '(') && !strchr(q, '[');
+}
+
 static void c_function(struct parser_t* p, struct json_t* d) {
   const char* name = jstr(d, "name");
   if (!c_name_ok(p, name)) return;
   const char* sc = jstr(d, "storageClass");
-  if (sc && strcmp(sc, "static") == 0) return;   // header-only helpers have no symbol to call
+  int is_static = sc && strcmp(sc, "static") == 0;   // header-only helper: no symbol to call, so it needs a C helper
 
   // return type: everything before the parameter list in "ret (params)"
   const char* q = jstr(jget(d, "type"), "qualType");
@@ -3903,20 +3917,55 @@ static void c_function(struct parser_t* p, struct json_t* d) {
   if (open <= 0) return;
   char rt[512];
   snprintf(rt, sizeof rt, "%.*s", open, q);
+  while (strlen(rt) > 0 && rt[strlen(rt) - 1] == ' ') rt[strlen(rt) - 1] = '\0';
   struct type_t* ret = c_type(rt);
-  if (!ret || ret->kind == TY_STRUCT || ret->kind == TY_ARRAY) return;
+  if (!ret || ret->kind == TY_ARRAY) return;
+  int sret = ret->kind == TY_STRUCT;
+  if (sret && !ret->complete) return;
+  int wrap = is_static || sret;
 
-  struct type_t* params[8];
+  struct type_t* params[32];
+  const char* pspell[32];
   int np = 0;
   struct json_t* inner = jget(d, "inner");
   for (int i = 0; inner && i < inner->n; i++) {
     struct json_t* a = inner->items[i];
     if (!jstr(a, "kind") || strcmp(jstr(a, "kind"), "ParmVarDecl") != 0) continue;
-    if (np == 8) return;
+    if (np == 32) return;
     struct type_t* t = c_type_of(a);
-    if (!t || t->kind == TY_VOID || t->kind == TY_STRUCT) return;
+    if (!t || t->kind == TY_VOID) return;
+    if (t->kind == TY_STRUCT) {
+      if (!t->complete) return;
+      wrap = 1;
+    }
     if (t->kind == TY_ARRAY) t = ptr_to(t->base);
+    pspell[np] = jstr(jget(a, "type"), "qualType");
     params[np++] = t;
+  }
+
+  char* def = NULL;
+  if (wrap) {
+    // the C helper: structs come in as pointers, a struct result goes out through one
+    if (jtrue(d, "variadic") || !c_simple_spelling(rt)) return;
+    for (int i = 0; i < np; i++) if (!c_simple_spelling(pspell[i])) return;
+    char b[8192];
+    int n = 0;
+    if (sret) n += snprintf(b + n, sizeof b - n, "void __nullc_w_%s(%s* r", name, rt);
+    else n += snprintf(b + n, sizeof b - n, "%s __nullc_w_%s(", rt, name);
+    for (int i = 0; i < np; i++) {
+      const char* sep = (i || sret) ? ", " : "";
+      if (params[i]->kind == TY_STRUCT) n += snprintf(b + n, sizeof b - n, "%s%s const* a%d", sep, pspell[i], i);
+      else n += snprintf(b + n, sizeof b - n, "%s%s a%d", sep, pspell[i], i);
+    }
+    if (np == 0 && !sret) n += snprintf(b + n, sizeof b - n, "void");
+    if (sret) n += snprintf(b + n, sizeof b - n, ") { *r = %s(", name);
+    else if (ret->kind == TY_VOID) n += snprintf(b + n, sizeof b - n, ") { %s(", name);
+    else n += snprintf(b + n, sizeof b - n, ") { return %s(", name);
+    for (int i = 0; i < np; i++)
+      n += snprintf(b + n, sizeof b - n, "%s%sa%d", i ? ", " : "", params[i]->kind == TY_STRUCT ? "*" : "", i);
+    n += snprintf(b + n, sizeof b - n, "); }\n");
+    if (n >= (int)sizeof b) return;
+    def = strdup(b);
   }
 
   if (p->nfuncs == MAX_FUNCS) return;
@@ -3929,6 +3978,9 @@ static void c_function(struct parser_t* p, struct json_t* d) {
   for (int i = 0; i < np; i++) f->params[i] = params[i];
   f->variadic = jtrue(d, "variadic");
   f->is_extern = 1;
+  f->wrap = wrap;
+  f->sret = sret;
+  f->wrap_def = def;
   f->src = err_src;
   f->file = err_file;
 }
@@ -4128,6 +4180,11 @@ static char* temp_path(const char* ext) {
   return strdup(b);
 }
 
+// every imported C header and its -I folder: the generated C helpers include them too
+static char* wrap_headers[MAX_IMPORTS];
+static char* wrap_dirs[MAX_IMPORTS];
+static int nwrap_headers;
+
 static void import_c_header(struct parser_t* p, const char* header, int spos, int send) {
   char* cfile = temp_path(".c");
   char* jfile = temp_path(".json");
@@ -4142,6 +4199,11 @@ static void import_c_header(struct parser_t* p, const char* header, int spos, in
   int slash = last_slash(p->cur_path);
   if (slash >= 0) snprintf(dir, sizeof dir, "-I%.*s", slash, p->cur_path);
   else snprintf(dir, sizeof dir, "-I.");
+  if (nwrap_headers < MAX_IMPORTS) {
+    wrap_headers[nwrap_headers] = strdup(header);
+    wrap_dirs[nwrap_headers] = strdup(dir);
+    nwrap_headers++;
+  }
 
   const char* cc = getenv("NULLC_CC");
   char cmd[16384];
@@ -4382,8 +4444,14 @@ static char* ll_bool(char* i1) {
 // the address of something you can assign to
 static char* ll_string(const char* s, int len);
 
+static char* ll_call(struct node_t* n);
+
 static char* ll_addr(struct node_t* n) {
   switch (n->type) {
+    case NODE_CALL:   // GetMousePosition().x, or passing it on to another helper
+      if (n->cfunc->sret) { ll_call(n); return S("%%l%d", -n->sret_off); }
+      fprintf(stderr, "nullc fatal error: not an address\n");
+      exit(1);
     case NODE_VAR:  return S("%%l%d", -n->offset);
     case NODE_GVAR: return S("@%.*s", n->glen, n->gname);
     case NODE_DEREF: {
@@ -4491,8 +4559,35 @@ static const char* ll_sig(struct func_t* f) {
   return S("%s", b);
 }
 
+static char* ll_addr(struct node_t* n);
+
+// a call through a generated C helper: struct arguments go by address, a struct result into its hidden local
+static char* ll_call_wrapped(struct node_t* n) {
+  struct func_t* f = n->cfunc;
+  char args[4096];
+  args[0] = '\0';
+  int i = 0;
+  if (f->sret) snprintf(args, sizeof args, "ptr %%l%d", -n->sret_off);
+  for (struct node_t* a = n->args; a != NULL; a = a->next, i++) {
+    struct type_t* pt = f->params[i];
+    const char* sep = (i || f->sret) ? ", " : "";
+    char* piece;
+    if (pt->kind == TY_STRUCT) piece = S("%sptr %s", sep, ll_addr(a));
+    else piece = S("%s%s%s %s", sep, lt(pt), ll_ext(pt), ll_val(a, pt));
+    strncat(args, piece, sizeof(args) - strlen(args) - 1);
+  }
+  if (f->sret || f->ret->kind == TY_VOID) {
+    out("  call void @__nullc_w_%.*s(%s)\n", f->len, f->name, args);
+    return NULL;
+  }
+  char* t = ll_new_tmp();
+  out("  %s = call%s %s @__nullc_w_%.*s(%s)\n", t, ll_ext(f->ret), lt(f->ret), f->len, f->name, args);
+  return t;
+}
+
 static char* ll_call(struct node_t* n) {
   struct func_t* f = n->cfunc;
+  if (f->wrap) return ll_call_wrapped(n);
   char args[4096];
   args[0] = '\0';
   int i = 0;
@@ -4673,8 +4768,15 @@ static char* ll_expr(struct node_t* n) {
     case NODE_EQ: case NODE_NE: case NODE_LT: case NODE_LE: case NODE_GT: case NODE_GE:
       return ll_cmp(n);
 
-    case NODE_CALL:
-      return ll_call(n);
+    case NODE_CALL: {
+      char* r = ll_call(n);
+      if (n->cfunc->sret) {   // the struct landed in its hidden local
+        char* t = ll_new_tmp();
+        out("  %s = load %s, ptr %%l%d\n", t, lt(n->ty), -n->sret_off);
+        return t;
+      }
+      return r;
+    }
 
     default:
       break;
@@ -5024,6 +5126,18 @@ static void ll_program(struct parser_t* p, struct node_t* tree) {
     struct func_t* f = &p->funcs[i];
     if (name_eq(f->name, f->len, "printf", 6)) have_printf = 1;
     int is_printf = name_eq(f->name, f->len, "printf", 6);
+    if (f->wrap) {
+      if (!f->used) continue;
+      char b[2048];
+      int n = snprintf(b, sizeof b, "%s", f->sret ? "ptr" : "");
+      for (int k = 0; k < f->nparams && n < (int)sizeof b; k++) {
+        struct type_t* pt = f->params[k];
+        n += snprintf(b + n, sizeof b - n, "%s%s%s", (k || f->sret) ? ", " : "", pt->kind == TY_STRUCT ? "ptr" : lt(pt), pt->kind == TY_STRUCT ? "" : ll_ext(pt));
+      }
+      if (f->sret) out("declare void @__nullc_w_%.*s(%s)\n", f->len, f->name, b);
+      else out("declare%s %s @__nullc_w_%.*s(%s)\n", ll_ext(f->ret), lt(f->ret), f->len, f->name, b);
+      continue;
+    }
     if (!f->defined && (f->used || is_printf)) out("declare%s %s @%.*s(%s)\n", ll_ext(f->ret), lt(f->ret), f->len, f->name, ll_decl_params(f));
   }
   if (!have_printf) out("declare i32 @printf(ptr, ...)\n");
@@ -5141,6 +5255,22 @@ static void append_arg(char* cmd, size_t cap, const char* arg) {
 #endif
 }
 
+// the C helpers for the C functions this program calls but nullC can't call directly; NULL if none
+static char* write_wrappers(struct parser_t* p, const char* base) {
+  int any = 0;
+  for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i].wrap && p->funcs[i].used) any = 1;
+  if (!any) return NULL;
+  char* path = malloc(strlen(base) + 16);
+  sprintf(path, "%s.wrap.c", base);
+  FILE* f = fopen(path, "wb");
+  if (!f) { fprintf(stderr, "nullc: cannot write '%s'\n", path); exit(1); }
+  fprintf(f, "// generated by nullc: C helpers for C functions nullC can't call directly\n");
+  for (int i = 0; i < nwrap_headers; i++) fprintf(f, "#include \"%s\"\n", wrap_headers[i]);
+  for (int i = 0; i < p->nfuncs; i++) if (p->funcs[i].wrap && p->funcs[i].used) fputs(p->funcs[i].wrap_def, f);
+  fclose(f);
+  return path;
+}
+
 int main(int argc, char** argv) {
   const char* input = NULL;
   const char* output = NULL;
@@ -5207,6 +5337,8 @@ int main(int argc, char** argv) {
     if (!ll_out) { fprintf(stderr, "nullc: cannot write '%s'\n", output); return 1; }
     ll_program(&p, p.prog_head);
     if (output) fclose(ll_out);
+    char* wpath = write_wrappers(&p, output ? output : "nullc_out");
+    if (wpath) fprintf(stderr, "nullc: note: this program calls C functions through helpers in '%s'; compile that file with it\n", wpath);
     return 0;
   }
 
@@ -5244,6 +5376,16 @@ int main(int argc, char** argv) {
   append_arg(cmd, sizeof cmd, opt);
   append_arg(cmd, sizeof cmd, "-Wno-override-module");
   append_arg(cmd, sizeof cmd, llpath);
+  char* wpath = write_wrappers(&p, exe);   // C helpers for struct-by-value / static inline C functions
+  if (wpath) {
+    for (int i = 0; i < nwrap_headers; i++) append_arg(cmd, sizeof cmd, wrap_dirs[i]);
+    for (int i = 0; i < nfw_dirs; i++) append_arg(cmd, sizeof cmd, fw_dirs[i]);
+    const char* cflags = getenv("NULLC_CFLAGS");
+    if (cflags) { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " %s", cflags); }
+    append_arg(cmd, sizeof cmd, "-x");
+    append_arg(cmd, sizeof cmd, "c");
+    append_arg(cmd, sizeof cmd, wpath);
+  }
   append_arg(cmd, sizeof cmd, "-o");
   append_arg(cmd, sizeof cmd, exe);
   for (int i = 0; i < nlibs; i++) append_arg(cmd, sizeof cmd, libs[i]);
@@ -5254,8 +5396,25 @@ int main(int argc, char** argv) {
   append_arg(cmd, sizeof cmd, "-llegacy_stdio_definitions");   // printf & co. live here with Microsoft's C library
 #endif
 
-  int rc = run_command(cmd);
+  int rc;
+  if (wpath) {
+
+   
+    char lto[16700];
+    snprintf(lto, sizeof lto, "%s", cmd);
+    append_arg(lto, sizeof lto, "-flto");
+#ifdef _WIN32
+    { size_t n = strlen(lto); snprintf(lto + n, sizeof lto - n, " 2> NUL"); }
+#else
+    { size_t n = strlen(lto); snprintf(lto + n, sizeof lto - n, " 2> /dev/null"); }
+#endif
+    rc = run_command(lto);
+    if (rc != 0) rc = run_command(cmd);
+  } else {
+    rc = run_command(cmd);
+  }
   if (!keep_ll) remove(llpath);
+  if (wpath && !keep_ll) remove(wpath);
   if (rc != 0) {
     fprintf(stderr, "nullc: clang failed (is clang installed? set NULLC_CC to use another one)\n");
     return 1;
