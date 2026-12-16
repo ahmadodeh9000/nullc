@@ -3225,8 +3225,10 @@ static void parse_func_rest(struct parser_t* p, const char* tname , int tlen, st
       struct type_t* ty = parse_type(p);
       if (ty->kind == TY_VOID && nparams == 0 && p->curr.type == TOK_RPAREN) break;   // f(void)
       check_object_type(ty);
-      if (ty->kind == TY_STRUCT) fail("pass structs by pointer");
+
+            if (ty->kind == TY_STRUCT && is_extern) fail("pass structs by pointer to extern functions, or import the C header instead"); // only extern fns fails now (self note for the future: refatoring ts will be a nightmare)
       if (nparams == 32) fail("too many params (max 32)");
+
       ptypes[nparams] = ty;
       if (p->curr.type == TOK_IDENT) {
         declare_var(p, p->curr.name, p->curr.len, ty);   // the PARAMETER's name
@@ -6253,8 +6255,9 @@ static char* ll_call(struct node_t* n) {
     else if (a->ty->kind == TY_INT && a->ty->size < 4) pt = ty_i32;    // C promotes small ints in '...'
     else if (a->ty->kind == TY_FLOAT) pt = ty_f64;                     // and floats to double
     else pt = a->ty;
-    char* v = ll_val(a, pt);
-    char* piece = S("%s%s%s %s", i ? ", " : "", lt(pt), ll_ext(pt), v);
+    char* piece;
+    if (pt->kind == TY_STRUCT) piece = S("%sptr %s", i ? ", " : "", ll_addr(a));   // structs go by address; the callee copies
+    else piece = S("%s%s%s %s", i ? ", " : "", lt(pt), ll_ext(pt), ll_val(a, pt));
     strncat(args, piece, sizeof(args) - strlen(args) - 1);
   }
 
@@ -6816,7 +6819,10 @@ static void ll_func(struct node_t* f) {
   char params[1024];
   params[0] = '\0';
   for (int i = 0; i < f->nparam; i++) {
-    char* piece = S("%s%s%s %%a%d", i ? ", " : "", lt(f->lvars[i].ty), ll_ext(f->lvars[i].ty), i);
+    struct type_t* t = f->lvars[i].ty;
+    char* piece;
+    if (t->kind == TY_STRUCT) piece = S("%sptr %%a%d", i ? ", " : "", i);   
+    else piece = S("%s%s%s %%a%d", i ? ", " : "", lt(t), ll_ext(t), i);
     strncat(params, piece, sizeof(params) - strlen(params) - 1);
   }
 
@@ -6830,7 +6836,11 @@ static void ll_func(struct node_t* f) {
     out("  %%l%d = alloca %s, align %d\n", -f->lvars[i].offset, lt(t), t->align);
   }
   for (int i = 0; i < f->nparam; i++) {
-    out("  store %s %%a%d, ptr %%l%d\n", lt(f->lvars[i].ty), i, -f->lvars[i].offset);
+    struct type_t* t = f->lvars[i].ty;
+    if (t->kind == TY_STRUCT)   
+      out("  call void @llvm.memcpy.p0.p0.i64(ptr %%l%d, ptr %%a%d, i64 %d, i1 false)\n", -f->lvars[i].offset, i, t->size);
+    else
+      out("  store %s %%a%d, ptr %%l%d\n", lt(t), i, -f->lvars[i].offset);
   }
 
   ll_stmt(f->funblock);
