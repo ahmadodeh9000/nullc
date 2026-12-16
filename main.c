@@ -5,7 +5,7 @@
 /**
  * TODO: 1) maybe add defer keyword next week (done)
  *       2) and start writing nullc.nc so i can finally bootstrap ig
- *       3) idk what else to do honestly, but i need to add function pointers
+ *       3) after 10 hours with no sleep now we need to polish and start the fucking bootstrap but i need to make some cool shit first
  */
 
 #include <stdio.h>
@@ -13,14 +13,19 @@
 #include <string.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <sys/stat.h>
 #ifdef _WIN32
 // just the one Windows function we need, instead of all of windows.h (whose macros clash with ordinary names)
 __declspec(dllimport) unsigned long __stdcall GetModuleFileNameA(void* module, char* buf, unsigned long size);
 #define strdup _strdup
 #include <process.h>
+#include <direct.h>
+#define getpid _getpid
 #else
 #include <unistd.h>
 #include <sys/wait.h>
+#include <dirent.h> 
+#include <time.h> // i hate 4d hahahah
 #endif
 
 //==============================================================================================================//
@@ -96,7 +101,7 @@ enum token_type_t{
   TOK_BNOT, // bitwise not
   TOK_BXOR, // bitwise xor
   TOK_BLSHIFT, // sll
-  TOK_BRSHIFT, // sra (we need the sign)
+  TOK_BRSHIFT, // sra (we need the sign), i miss my compiler when it was emitting shitty unoptimized riscv :(
 
   TOK_PRINT,
 
@@ -148,6 +153,15 @@ static const char* err_file = "?";
 static int opt_debug = 0;            // -debug: check pointers for null while the program runs
 static const char* fw_dirs[16];      // -FDIR: extra folders with macOS frameworks (for import and linking)
 static int nfw_dirs = 0;
+static char cli_cflags[8192];   // -I and -D from the command line, for clang when it reads C headers
+
+// what clang gets when it reads C headers: NULLC_CFLAGS, then -I / -D from the command line
+static const char* c_flags(void) {
+  static char b[16384];
+  const char* env = getenv("NULLC_CFLAGS");
+  snprintf(b, sizeof b, "%s%s%s", env ? env : "", env && cli_cflags[0] ? " " : "", cli_cflags);
+  return b[0] ? b : NULL;
+}
 static const char* err_src = "";    // source text of the file being compiled
 static int err_pos = 0;             // byte offset where the current token starts
 static int err_end = 0;             // and where it ends
@@ -954,13 +968,15 @@ enum type_kind_t {
   TY_ARRAY,
   TY_STRUCT,
   TY_FLOAT,
+  TY_FUNC,     // what a 'fn' points at: fn i32(i32) is a pointer to one of these
 };
 
 struct field_t {
   const char* name;
   int len;
   struct type_t* ty;
-  int offset;
+  int offset;      // bytes; for a bitfield, the byte its bits start in
+  int bit, width;  // a C bitfield: its first bit within that byte, and how many bits (0 = not a bitfield)
 };
 
 struct type_t {
@@ -976,6 +992,10 @@ struct type_t {
   int nfields;
   int complete;
   int nonnull;           // T!: a pointer that is never null
+  const char* cspell;    // a C struct's name as C writes it ("struct stat", "Color"), for generated C
+  struct type_t** params; // TY_FUNC: parameter types (base is the return type)
+  int nparams;
+  int variadic;
 };
 
 
@@ -1018,6 +1038,26 @@ static struct type_t* ptr_to (struct type_t* base) {
   return t;
 }
 
+// the type behind 'fn RET(PARAMS)'
+static struct type_t* func_type(struct type_t* ret, struct type_t** params, int n, int variadic) {
+  struct type_t* t = calloc(1, sizeof(struct type_t));
+  t->kind = TY_FUNC;
+  t->base = ret;
+  t->size = 1;
+  t->align = 1;
+  t->nparams = n;
+  t->variadic = variadic;
+  if (n) {
+    t->params = calloc(n, sizeof(struct type_t*));
+    for (int i = 0; i < n; i++) t->params[i] = params[i];
+  }
+  return t;
+}
+
+static int is_fnptr(struct type_t* t) {
+  return t && t->kind == TY_PTR && t->base && t->base->kind == TY_FUNC;
+}
+
 static struct type_t* array_of(struct type_t* base, int n) {
   struct type_t* t = calloc(1, sizeof(struct type_t));
 
@@ -1049,6 +1089,7 @@ struct var_t {
   long long init;   // for global
   double finit;     // for a float global
   const char* init_str; // for global u8* := "..."
+  const char* init_fn;  // for a global 'fn' := some_function
   int init_strlen;
   struct type_t* ty;
   int depth;        // block depth it was declared at
@@ -1070,6 +1111,8 @@ struct func_t {
   int wrap;             // C function nullC can't call directly (struct by value, static inline): call a generated C helper
   int sret;             // the helper returns the struct through a pointer (its first argument)
   const char* wrap_def; // the helper's C code
+  int alias;            // '#define pcre2_compile pcre2_compile_8': index + 1 of the real function
+  int getter;           // a C macro used like a variable: 1 = its value, 2 = its address (errno = 0 works)
   int defined;
   int used;
   int pos, end;     // where it was first declared
@@ -1090,6 +1133,7 @@ struct const_t {
   int is_float;     // from a C #define like M_PI
   double fval;
   int is_bool; // for const bool
+  struct type_t* cty; // a 64-bit C constant like ((uint64_t)-1): keeps its width in '...' calls
 };
 
 #define MAX_VARS 2048
@@ -1269,6 +1313,7 @@ static struct var_t* declare_global(struct parser_t* p, const char* name, int le
   return g;
 }
 
+// easter egg: (for the readers who is seeing this, i know one file compiler is stupid but i am trying to write good comments until i polish, and thanks for ur support :D )
 
 //=== AST ============================================================================
 enum node_type_t {
@@ -1304,6 +1349,8 @@ enum node_type_t {
   NODE_SRA, // shift right
   NODE_FUNC,
   NODE_CALL,
+  NODE_FUNCREF,   // a function used as a value: @name
+  NODE_CALLPTR,   // a call through a fn value
   NODE_RET,
   NODE_BLOCK,
   NODE_CAST,
@@ -1326,6 +1373,9 @@ struct node_t {
   int fixed;        // for true , false and null
   const char* where; // "file.nc:12", for runtime error messages
   int sret_off;      // a call that returns a struct: the hidden local it lands in
+  struct node_t* callee; // NODE_CALLPTR: the fn value being called
+  int mbit, mwidth;      // NODE_MEMBER of a C bitfield
+  int munaligned;        // NODE_MEMBER of a packed C struct: load and store it with align 1
   union {
     long long num_val;    // when type = node num
     double fnum;          // when type = node fnum
@@ -1373,6 +1423,7 @@ static struct node_t* parse_stmt_list(struct parser_t* p, enum token_type_t stop
 static void check_assign(struct type_t* target, struct node_t* value);
 static int is_nonnull(struct node_t* v);
 static char* src_where(int pos);
+static const char* c_skip_reason(const char* name, int len);
 static int always_returns(struct node_t* s);
 static struct node_t* make_add(struct node_t* l, struct node_t* r);
 
@@ -1406,7 +1457,22 @@ static char* type_name(struct type_t* t) {
     case TY_INT:   snprintf(b, sizeof b, "%c%d", t->is_signed ? 'i' : 'u', t->size * 8); break;
     case TY_FLOAT: snprintf(b, sizeof b, "f%d", t->size * 8); break;
     case TY_VOID:  snprintf(b, sizeof b, "void"); break;
-    case TY_PTR:   { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s%c", bn, t->nonnull ? '!' : '*'); free(bn); break; }
+    case TY_PTR:
+      if (t->base->kind == TY_FUNC) { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s%s", bn, t->nonnull ? "!" : ""); free(bn); break; }
+      { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s%c", bn, t->nonnull ? '!' : '*'); free(bn); break; }
+    case TY_FUNC: {
+      char* rn = type_name(t->base);
+      int n = snprintf(b, sizeof b, "fn %s(", rn);
+      free(rn);
+      for (int i = 0; i < t->nparams && n < (int)sizeof b; i++) {
+        char* pn = type_name(t->params[i]);
+        n += snprintf(b + n, sizeof b - n, "%s%s", i ? ", " : "", pn);
+        free(pn);
+      }
+      if (t->variadic && n < (int)sizeof b) n += snprintf(b + n, sizeof b - n, "%s...", t->nparams ? ", " : "");
+      if (n < (int)sizeof b) snprintf(b + n, sizeof b - n, ")");
+      break;
+    }
     case TY_ARRAY: { char* bn = type_name(t->base); snprintf(b, sizeof b, "%s[%d]", bn, t->arr_len); free(bn); break; }
     case TY_STRUCT: snprintf(b, sizeof b, "%.*s", t->name_len, t->name); break;
   }
@@ -1443,16 +1509,65 @@ static int same_type(struct type_t* t1,struct type_t* t2) {
   if (t1->kind != t2->kind) return 0;
   if (t1->kind == TY_PTR)   return same_type(t1->base,t2->base);
   if (t1->kind == TY_ARRAY) return t1->arr_len == t2->arr_len && same_type(t1->base, t2->base);
+  if (t1->kind == TY_FUNC) {
+    if (t1->nparams != t2->nparams || t1->variadic != t2->variadic || !same_type(t1->base, t2->base)) return 0;
+    for (int i = 0; i < t1->nparams; i++) if (!same_type(t1->params[i], t2->params[i])) return 0;
+    return 1;
+  }
   return t1 == t2;
+}
+
+static struct token_t peek(struct parser_t* p);
+
+// 'fn' is only a word inside types: fn i32(i32) f; a variable may still be called fn, but kinda cool using fn, it feels now less than a cheap c++ cpy :/
+static int is_fn_word(struct parser_t* p, struct token_t t) {
+  return t.type == TOK_IDENT && t.len == 2 && t.name[0] == 'f' && t.name[1] == 'n' && !find_named_type(p, t.name, 2);
 }
 
 static int is_type_start(struct parser_t* p) {
   if (is_type_tok(p->curr.type)) return 1;
-  return p->curr.type == TOK_IDENT && find_named_type(p, p->curr.name, p->curr.len) != NULL;
+  if (is_fn_word(p, p->curr) && !find_var(p, p->curr.name, p->curr.len)) {
+    struct token_t n = peek(p);
+    return is_type_tok(n.type) || is_fn_word(p, n) || (n.type == TOK_IDENT && find_named_type(p, n.name, n.len));
+  }
+  if (p->curr.type != TOK_IDENT || !find_named_type(p, p->curr.name, p->curr.len)) return 0;
+  // 'stat' can be a type and a C function: stat(...) is the call
+  if (find_func(p, p->curr.name, p->curr.len) && peek(p).type == TOK_LPAREN) return 0;
+  return 1;
 }
 
 static struct type_t* parse_type (struct parser_t* p) {
   struct type_t* t = ty_int;
+
+  // fn RET(P1, P2, ...): a pointer to a function. Parameter names are allowed and ignored.
+  if (is_fn_word(p, p->curr) && is_type_start(p)) {
+    advance(p);
+    struct type_t* ret = parse_type(p);
+    expect(p, TOK_LPAREN, "expected '(' after the return type of 'fn'");
+    struct type_t* params[32];
+    int np = 0, variadic = 0;
+    if (p->curr.type == TOK_VOID && peek(p).type == TOK_RPAREN) advance(p);
+    while (p->curr.type != TOK_RPAREN) {
+      if (p->curr.type == TOK_ELLIPSIS) { advance(p); variadic = 1; break; }
+      if (np == 32) fail("too many parameters (32 at most)");
+      struct type_t* pt = parse_type(p);
+      if (pt->kind == TY_VOID) fail("a parameter can't be void");
+      if (p->curr.type == TOK_IDENT) advance(p);       // a name, for reading only
+      params[np++] = pt;
+      if (p->curr.type != TOK_COMMA) break;
+      advance(p);
+    }
+    expect(p, TOK_RPAREN, "expected ')' to close the parameters of 'fn'");
+    t = ptr_to(func_type(ret, params, np, variadic));
+    if (p->curr.type == TOK_NOT) { advance(p); t->nonnull = 1; }
+    while (p->curr.type == TOK_STAR || p->curr.type == TOK_NOT) {
+      int bang = p->curr.type == TOK_NOT;
+      advance(p);
+      t = ptr_to(t);
+      if (bang) { t->nonnull = 1; break; }
+    }
+    return t;
+  }
 
   if (p->curr.type == TOK_IDENT) {
     t = find_named_type(p, p->curr.name, p->curr.len);
@@ -1858,8 +1973,12 @@ static char* func_signature(struct func_t* f) {
   return strdup(b);
 }
 
+static int is_cmacro_fn(const char* name, int len);
+static struct node_t* cmacro_call(struct parser_t* p, const char* name, int len, int pos, int end);
+
 static struct node_t* make_call(struct parser_t* p, const char* name, int len, struct node_t* args, int nargs, int pos) {
   struct func_t* f = find_func(p, name, len);
+  for (int hops = 0; f->alias && hops < 16; hops++) { f = &p->funcs[f->alias - 1]; name = f->name; len = f->len; }
   if (nargs < f->nparams || (nargs > f->nparams && !f->variadic)) {
     report_at(pos, p->prev_end, fmt_msg("it is declared as: %s", func_signature(f)),
               "'%.*s' expects %d argument%s, got %d", len, name, f->nparams, f->nparams == 1 ? "" : "s", nargs);
@@ -1883,6 +2002,31 @@ static struct node_t* make_call(struct parser_t* p, const char* name, int len, s
     p->vars[p->nvars - 1].dead = 1;
   }
   f->used = 1;
+  return node;
+}
+
+// f(x) where f is a value of type 'fn ...'
+static struct node_t* make_callptr(struct parser_t* p, struct node_t* fnv, struct node_t* args, int nargs, int pos) {
+  struct type_t* ft = fnv->ty->base;
+  if (nargs < ft->nparams || (nargs > ft->nparams && !ft->variadic)) {
+    char* tn = type_name(fnv->ty);
+    report_at(pos, p->prev_end, fmt_msg("its type is: %s", tn),
+              "this call expects %d argument%s, got %d", ft->nparams, ft->nparams == 1 ? "" : "s", nargs);
+  }
+  int k = 0;
+  for (struct node_t* a = args; a != NULL; a = a->next, k++) {
+    if (k < ft->nparams) check_assign(ft->params[k], a);
+    else check_scalar(a);
+  }
+  struct node_t* node = calloc(1, sizeof(struct node_t));
+  node->type = NODE_CALLPTR;
+  node->callee = fnv;
+  node->args = args;
+  node->nargs = nargs;
+  node->ty = ft->base;
+  node->pos = pos;
+  node->end = p->prev_end;
+  if (opt_debug && !fnv->ty->nonnull) node->where = src_where(pos);
   return node;
 }
 
@@ -1941,6 +2085,7 @@ static struct node_t* new_deref(struct node_t* ptr) {
     report_at(ptr->pos, ptr->end, NULL, "cannot dereference a non-pointer ('%s')", tn);
   }
   if (ptr->ty->base->kind == TY_VOID) fail_at(ptr, "cast it to a real pointer type first, e.g. (u8*)p", "cannot dereference a void*");
+  if (ptr->ty->base->kind == TY_FUNC) fail_at(ptr, "call it instead: f(...)", "cannot dereference a 'fn' value");
   struct node_t* n = new_bin(ptr, NULL, NODE_DEREF);
   n->ty = ptr->ty->base;                       // *(int*) is int
   if (opt_debug) n->where = src_where(ptr->pos);
@@ -1964,6 +2109,9 @@ static struct node_t* new_member(struct parser_t* p, struct node_t* base) {
       n->mbase = base;
       n->moffset = f->offset;
       n->ty = f->ty;
+      n->mbit = f->bit;
+      n->mwidth = f->width;
+      n->munaligned = f->ty->align > 1 && (f->offset % f->ty->align != 0 || st->align < f->ty->align);
       return n;
     }
   }
@@ -2057,8 +2205,15 @@ static struct node_t* parse_primary_inner(struct parser_t* p) {
     int tpos = p->curr.pos, tend = p->curr.end;
     advance(p);                                   // consume the name
 
-    if (p->curr.type == TOK_LPAREN) {
+    struct var_t* fv = find_var(p, tname, tlen);
+    if (!fv && !find_func(p, tname, tlen)) fv = find_global(p, tname, tlen);
+    int via_value = p->curr.type == TOK_LPAREN && fv && is_fnptr(fv->ty);   // cb(x): parse_postfix makes the call
+    if (p->curr.type == TOK_LPAREN && !via_value && !find_func(p, tname, tlen) && is_cmacro_fn(tname, tlen))
+      return cmacro_call(p, tname, tlen, tpos, tend);   // MIN(a, b), SDL_BUTTON(1): a C function-like macro
+    if (p->curr.type == TOK_LPAREN && !via_value) {
       if (!find_func(p, tname, tlen)) {
+        const char* why = c_skip_reason(tname, tlen);
+        if (why) report_at(tpos, tend, why, "'%.*s' is in a C header, but nullC can't call it yet", tlen, tname);
         struct suggest_t sg;
         suggest_start(&sg, tname, tlen);
         suggest_names(p, &sg, 1, 0);
@@ -2066,6 +2221,8 @@ static struct node_t* parse_primary_inner(struct parser_t* p) {
         if (!help) help = "define or declare it above this call (a prototype ends with ';'), or import the file that has it";
         report_at(tpos, tend, help, "undeclared function '%.*s'", tlen, tname);
       }
+      if (find_func(p, tname, tlen)->getter)
+        report_at(tpos, tend, "use it without ()", "'%.*s' is a C macro for a value, not a function", tlen, tname);
       int n;
       struct node_t* args = parse_args(p, &n);
       return make_call(p, tname, tlen, args, n, tpos);
@@ -2077,11 +2234,41 @@ static struct node_t* parse_primary_inner(struct parser_t* p) {
     if (g && g->sym) return new_gvar(g->sym, (int)strlen(g->sym), g->ty);
     if (g) return new_gvar(tname, tlen, g->ty);
     struct const_t* c = find_const(p, tname, tlen);
+    struct func_t* mg = c ? NULL : find_func(p, tname, tlen);
+    if (mg && mg->getter) {           // a C macro like errno or RAYWHITE: its generated helper gives the value
+      struct node_t* call = make_call(p, tname, tlen, NULL, 0, tpos);
+      call->pos = tpos; call->end = tend;
+      return mg->getter == 2 ? new_deref(call) : call;
+    }
     //if (c) return c->is_float ? new_fnum(c->fval) : new_num(c->val);
     if (c) {
       if (c->is_float) return new_fnum(c->fval);
       struct node_t* n = new_num(c->val);
       if (c->is_bool) { n->ty = ty_bool; n->fixed = 1; }
+      if (c->cty) n->ty = c->cty;
+      return n;
+    }
+
+    struct func_t* fr = find_func(p, tname, tlen);
+    if (fr) {   // a function as a value: fn i32(i32) f := twice;
+      for (int hops = 0; fr->alias && hops < 16; hops++) fr = &p->funcs[fr->alias - 1];
+      if (fr->wrap)
+        report_at(tpos, tend, "wrap it in a nullC function and use that one",
+                  "'%.*s' is called through a generated C helper, so it has no address nullC can take", tlen, tname);
+      for (int i = 0; i < fr->nparams; i++)
+        if (fr->params[i]->kind == TY_STRUCT)
+          report_at(tpos, tend, "pass a pointer to the struct instead", "a function that takes a struct by value can't be used as a 'fn' value yet");
+      if (fr->ret->kind == TY_STRUCT)
+        report_at(tpos, tend, "return it through a pointer instead", "a function that returns a struct can't be used as a 'fn' value yet");
+      struct node_t* n = calloc(1, sizeof(struct node_t));
+      n->type = NODE_FUNCREF;
+      n->gname = fr->name;
+      n->glen = fr->len;
+      n->ty = ptr_to(func_type(fr->ret, fr->params, fr->nparams, fr->variadic));
+      n->ty->nonnull = 1;
+      n->pos = tpos;
+      n->end = tend;
+      fr->used = 1;
       return n;
     }
 
@@ -2089,7 +2276,6 @@ static struct node_t* parse_primary_inner(struct parser_t* p) {
     suggest_start(&sg, tname, tlen);
     suggest_names(p, &sg, 0, 1);
     char* help = suggest_text(&sg);
-    if (!help && find_func(p, tname, tlen)) help = "this is a function: call it with ()";
     report_at(tpos, tend, help, "undeclared variable '%.*s'", tlen, tname);
   }
 
@@ -2149,6 +2335,13 @@ static struct node_t* parse_postfix(struct parser_t* p) {
       continue;
     }
 
+    if (p->curr.type == TOK_LPAREN && is_fnptr(n->ty)) {
+      int k;
+      struct node_t* args = parse_args(p, &k);
+      n = make_callptr(p, n, args, k, start);
+      continue;
+    }
+
     break;
   }
 
@@ -2200,6 +2393,7 @@ static struct node_t* parse_unary(struct parser_t* p) {
     struct node_t* child = parse_factor(p);
     if (child->type == NODE_ADDR && child->left->ty->kind == TY_ARRAY) return child;   // &arr is the array's address
     if (!is_lvalue(child)) fail("cannot take the address of this expression");
+    if (child->type == NODE_MEMBER && child->mwidth) fail_at(child, "copy it into a variable first", "cannot take the address of a bitfield");
     struct node_t* n = new_bin(child, NULL, NODE_ADDR);
     n->ty = ptr_to(child->ty);                 // &(int) is int*
     return n;
@@ -2215,6 +2409,7 @@ static struct node_t* make_add(struct node_t* l, struct node_t* r) {
   if (l->ty->kind == TY_PTR && r->ty->kind == TY_PTR) fail("cannot add two pointers");
   if (l->ty->kind != TY_PTR || r->ty->kind != TY_INT) fail("cannot add these values");
   if (l->ty->base->kind == TY_VOID) fail("pointer arithmetic on void*, cast it first");
+  if (l->ty->base->kind == TY_FUNC) fail("no arithmetic on 'fn' values");
   struct node_t* scaled = new_bin(r, new_num(size_of(l->ty->base)), NODE_MUL);
   scaled->ty = ty_i64;
   struct node_t* n = new_bin(l, scaled, NODE_ADD);
@@ -2507,7 +2702,7 @@ static struct node_t* parse_coalesce(struct parser_t* p, struct node_t* left) {
   else {
     struct node_t* v = parse_or(p);
     if (v->ty->kind == TY_VOID) {
-      if (v->type != NODE_CALL) fail("expected a value after '?\?'");
+      if (v->type != NODE_CALL && v->type != NODE_CALLPTR) fail("expected a value after '?\?'");
       n->els = v;   // exit(1), panic(...): if it ever returns, the program stops
     } else {
       struct type_t* want = calloc(1, sizeof(struct type_t));
@@ -2738,7 +2933,7 @@ static struct node_t* parse_simple(struct parser_t* p) {
     return new_bin(lhs, value, NODE_ASSIGN);
   }
 
-  if (lhs->type == NODE_CALL) return lhs;
+  if (lhs->type == NODE_CALL || lhs->type == NODE_CALLPTR) return lhs;
 
   if (is_lvalue(lhs)) fail("expected ':='");
   fail("expected a statement");
@@ -3093,6 +3288,7 @@ static void parse_struct(struct parser_t* p) {
 
     offset = align_up(offset, ft->align);
     struct field_t* f = &st->fields[st->nfields++];
+    memset(f, 0, sizeof *f);
     f->name = fname;
     f->len = flen;
     f->ty = ft;
@@ -3388,6 +3584,14 @@ static void parse_top_lvl(struct parser_t* p) {
         if (ty->kind != TY_PTR) report_help("null only goes in a pointer", "type mismatch: expected '%s', found 'void*'", type_name(ty));
         g->init = 0;
         advance(p);
+        expect(p,TOK_SEMI,"expected ';'");
+        return;
+      }
+      if (is_fnptr(ty) && p->curr.type == TOK_IDENT && find_func(p, p->curr.name, p->curr.len)) {   // fn i32(i32) f := twice;
+        struct node_t* e = parse_or(p);
+        if (e->type != NODE_FUNCREF) fail("global initializer must be a constant");
+        check_assign(ty, e);
+        g->init_fn = fmt_msg("%.*s", e->glen, e->gname);
         expect(p,TOK_SEMI,"expected ';'");
         return;
       }
@@ -3688,13 +3892,80 @@ static struct type_t* c_builtin(const char* b) {
 }
 
 // a C type, as clang spells it, to a nullC type; NULL if nullC can't express it
+static struct type_t* c_type(const char* spelled);
+
+// "int (*)(const void *, const void *)" -> fn i32(void*, void*), or NULL
+static struct type_t* c_fn_type(const char* t) {
+  // the outermost (*), or (**) for a pointer to one: the first at bracket depth 0
+  int depth = 0, star = -1, nstars = 0, n = (int)strlen(t);
+  for (int i = 0; i + 2 < n; i++) {
+    if (depth == 0 && t[i] == '(' && t[i + 1] == '*') {
+      int k = i + 1;
+      while (t[k] == '*') k++;
+      if (t[k] == ')') { star = i; nstars = k - i - 1; break; }
+    }
+    if (t[i] == '(' || t[i] == '[') depth++;
+    else if (t[i] == ')' || t[i] == ']') depth--;
+  }
+  if (star < 0) return NULL;
+  const char* lp = t + star + 2 + nstars;
+  while (*lp == ' ') lp++;
+  if (*lp != '(' || n < 2 || t[n - 1] != ')') return NULL;
+  // the parameter list must run to the end
+  depth = 0;
+  for (const char* c = lp; *c; c++) {
+    if (*c == '(') depth++;
+    else if (*c == ')' && --depth == 0 && c != t + n - 1) return NULL;
+  }
+  char rs[512];
+  if (star >= (int)sizeof rs) return NULL;
+  snprintf(rs, sizeof rs, "%.*s", star, t);
+  struct type_t* ret = c_type(rs);
+  if (!ret || ret->kind == TY_STRUCT || ret->kind == TY_ARRAY) return NULL;
+
+  struct type_t* params[32];
+  int np = 0, variadic = 0;
+  const char* a = lp + 1;
+  const char* end = t + n - 1;
+  while (a < end) {
+    while (*a == ' ') a++;
+    const char* b = a;
+    depth = 0;
+    while (b < end && !(depth == 0 && *b == ',')) {
+      if (*b == '(' || *b == '[') depth++;
+      else if (*b == ')' || *b == ']') depth--;
+      b++;
+    }
+    char ps[512];
+    if (b - a >= (int)sizeof ps) return NULL;
+    snprintf(ps, sizeof ps, "%.*s", (int)(b - a), a);
+    int pl = (int)strlen(ps);
+    while (pl > 0 && ps[pl - 1] == ' ') ps[--pl] = '\0';
+    if (strcmp(ps, "...") == 0) variadic = 1;
+    else if (strcmp(ps, "void") == 0 && np == 0 && b == end) {}
+    else if (pl > 0) {
+      struct type_t* pt = c_type(ps);
+      if (!pt || pt->kind == TY_VOID || pt->kind == TY_STRUCT) return NULL;
+      if (pt->kind == TY_ARRAY) pt = ptr_to(pt->base);
+      if (np == 32) return NULL;
+      params[np++] = pt;
+    }
+    a = b + 1;
+  }
+  if (np == 0 && !variadic && !strstr(lp, "void")) return NULL;   // 'int (*)()' takes anything: keep it a void*
+  struct type_t* r = ptr_to(func_type(ret, params, np, variadic));
+  for (int i = 1; i < nstars; i++) r = ptr_to(r);   // int (**)(int): where to store one
+  return r;
+}
+
 static struct type_t* c_type(const char* spelled) {
   char t[512];
   ctype_clean(spelled, t, sizeof t);
   int n = (int)strlen(t);
 
-  // function pointers: nullC can hold them as plain pointers
-  if (strstr(t, "(*)") || strstr(t, "(^)")) return ptr_to(ty_void);
+  // function pointers become 'fn' types; anything nullC can't express stays a plain void*
+  if (strstr(t, "(*)") || strstr(t, "(**")) { struct type_t* ft = c_fn_type(t); return ft ? ft : ptr_to(ty_void); }
+  if (strstr(t, "(^)")) return ptr_to(ty_void);
   if (strchr(t, '(')) return NULL;
 
   // arrays: T[N]
@@ -3727,7 +3998,7 @@ static struct type_t* c_type(const char* spelled) {
   }
   if (!base) return stars ? ptr_to(ty_void) : NULL;
 
-  if (stars == 0) return base == ty_opaque ? NULL : base;
+  if (stars == 0) return base == ty_opaque || (base->kind == TY_STRUCT && !base->complete) ? NULL : base;
   if (base == ty_opaque) base = ty_void;     // pointer to something we can't see inside: void*
   for (int i = 0; i < stars; i++) base = ptr_to(base);
   return base;
@@ -3752,6 +4023,16 @@ static int c_name_ok(struct parser_t* p, const char* name) {
   return !find_func(p, name, len) && !find_global(p, name, len) && !find_const(p, name, len) && !find_named_type(p, name, len);
 }
 
+// C keeps struct tags apart from other names, so 'struct stat' and stat() can live together; in nullC
+// 'stat s;' is the type and 'stat(path, &s)' the call
+static int c_name_ok_beside(struct parser_t* p, const char* name, int is_func) {
+  if (!name || !name[0] || name[0] == '_') return 0;
+  int len = (int)strlen(name);
+  if (lookup_keyword(name, len) != -1) return 0;
+  if (find_global(p, name, len) || find_const(p, name, len)) return 0;
+  return is_func ? !find_func(p, name, len) : !find_named_type(p, name, len);
+}
+
 static void c_add_const(struct parser_t* p, const char* name, long long v, int is_float, double fv) {
   if (!c_name_ok(p, name) || p->nconsts == MAX_CONSTS) return;
   struct const_t* c = &p->consts[p->nconsts++];
@@ -3762,15 +4043,24 @@ static void c_add_const(struct parser_t* p, const char* name, long long v, int i
   c->fval = fv;
 }
 
+// every C struct of an import; clang then gives the true offsets, sizes and alignments of all of them
+// (bitfields, packed, #pragma pack, aligned fields, anonymous unions...): see c_layouts
+struct lay_rec_t { struct type_t* st; struct json_t* decl; int is_union; int simple; };
+static struct lay_rec_t* lay_recs;
+static int nlay_recs, caplay_recs;
+
 static void c_struct(struct parser_t* p, struct json_t* d, struct json_t* idmap_ids, struct type_t*** idmap_tys) {
   (void)idmap_ids; (void)idmap_tys;
   const char* tag = jstr(d, "tagUsed");
   const char* name = jstr(d, "name");
   int union_ = tag && strcmp(tag, "union") == 0;
   char key[300];
+  struct type_t* placeholder = NULL;   // 'typedef struct Node Node;' came first: fill that type in
   if (name) {
     snprintf(key, sizeof key, "%s %s", union_ ? "union" : "struct", name);
-    if (cmap_find(key) && cmap_find(key)->ty) return;   // already have its definition
+    struct cmap_t* m = cmap_find(key);
+    if (m && m->ty && (m->ty->complete || m->ty->nfields < 0)) return;   // already have (or wait for) its definition
+    if (m && m->ty) placeholder = m->ty;
   }
   if (!jtrue(d, "completeDefinition")) {
     if (name && !cmap_find(key)) cmap_add(key, NULL);   // opaque
@@ -3778,26 +4068,41 @@ static void c_struct(struct parser_t* p, struct json_t* d, struct json_t* idmap_
   }
 
   struct json_t* inner = jget(d, "inner");
-  struct type_t* st = calloc(1, sizeof(struct type_t));
+  struct type_t* st = placeholder ? placeholder : calloc(1, sizeof(struct type_t));
   st->kind = TY_STRUCT;
-  st->name = name ? strdup(name) : "(unnamed)";
-  st->name_len = (int)strlen(st->name);
+  if (!placeholder) {
+    st->name = name ? strdup(name) : "(unnamed)";
+    st->name_len = (int)strlen(st->name);
+  }
   st->align = 1;
-  int cap = 8, offset = 0, ok = 1, biggest = 0;
+  st->nfields = 0;
+  // register it before the fields, so 'struct Node* next' inside points at this very type
+  if (name && !placeholder) { if (cmap_find(key)) cmap_find(key)->ty = st; else cmap_add(key, st); placeholder = st; }
+  const char* id = jstr(d, "id");
+  if (id) {   // unnamed structs are picked up by the typedef that names them
+    char idkey[64];
+    snprintf(idkey, sizeof idkey, "#%s", id);
+    cmap_add(idkey, st);
+  }
+  if (name && !st->cspell) st->cspell = strdup(key);
+  if (name && c_name_ok_beside(p, name, 0)) add_named_type(p, strdup(name), (int)strlen(name), st);
+
+  // nullC's own layout for plain structs; anything unusual waits for clang
+  int cap = 8, offset = 0, simple = 1, biggest = 0;
   st->fields = malloc(sizeof(struct field_t) * cap);
-  for (int i = 0; inner && i < inner->n && ok; i++) {
+  for (int i = 0; inner && i < inner->n && simple; i++) {
     struct json_t* f = inner->items[i];
     const char* k = jstr(f, "kind");
     if (!k) continue;
-    if (strcmp(k, "PackedAttr") == 0 || strcmp(k, "AlignedAttr") == 0) ok = 0;
-    if (strcmp(k, "FieldDecl") != 0) continue;
-    if (jtrue(f, "isBitfield") || !jstr(f, "name")) { ok = 0; break; }
+    if (strcmp(k, "FieldDecl") != 0) { if (strcmp(k, "FullComment") != 0) simple = 0; continue; }   // attributes, nested records
+    if (jtrue(f, "isBitfield") || !jstr(f, "name") || jget(f, "inner")) { simple = 0; break; }        // (inner: an aligned attribute)
     struct type_t* ft = c_type_of(f);
-    if (!ft || ft->kind == TY_VOID || !ft->complete) { ok = 0; break; }
+    if (!ft || ft->kind == TY_VOID || !ft->complete) { simple = 0; break; }
     if (st->nfields == cap) { cap *= 2; st->fields = realloc(st->fields, sizeof(struct field_t) * cap); }
     if (union_) offset = 0;                     // a union's fields all start at 0
     offset = align_up(offset, ft->align);
     struct field_t* fd = &st->fields[st->nfields++];
+    memset(fd, 0, sizeof *fd);
     fd->name = strdup(jstr(f, "name"));
     fd->len = (int)strlen(fd->name);
     fd->ty = ft;
@@ -3806,23 +4111,19 @@ static void c_struct(struct parser_t* p, struct json_t* d, struct json_t* idmap_
     if (offset > biggest) biggest = offset;
     if (ft->align > st->align) st->align = ft->align;
   }
-  if (!ok) {
-    if (name && !cmap_find(key)) cmap_add(key, NULL);
-    return;
+  if (simple) {
+    st->size = align_up(biggest, st->align);    // a union is as big as its biggest field
+    st->complete = 1;
+  } else {
+    st->nfields = -1;   // waiting for clang (c_layouts)
+    st->align = 1;
   }
-  st->size = align_up(biggest, st->align);    // a union is as big as its biggest field
-  st->complete = 1;
-  if (name) {
-    cmap_add(key, st);
-    if (c_name_ok(p, name)) add_named_type(p, st->name, st->name_len, st);
-  }
-  // unnamed structs are picked up by the typedef that names them
-  const char* id = jstr(d, "id");
-  if (id) {
-    char idkey[64];
-    snprintf(idkey, sizeof idkey, "#%s", id);
-    cmap_add(idkey, st);
-  }
+  if (nlay_recs == caplay_recs) { caplay_recs = caplay_recs ? caplay_recs * 2 : 64; lay_recs = realloc(lay_recs, caplay_recs * sizeof *lay_recs); }
+  lay_recs[nlay_recs].st = st;
+  lay_recs[nlay_recs].decl = d;
+  lay_recs[nlay_recs].is_union = union_;
+  lay_recs[nlay_recs].simple = simple;
+  nlay_recs++;
 }
 
 static const char* c_record_ref(struct json_t* d) {
@@ -3854,19 +4155,26 @@ static void c_typedef(struct parser_t* p, struct json_t* d) {
     struct json_t* ty = jget(d, "type");
     const char* q = jstr(ty, "qualType");
     if (q && (strncmp(q, "struct ", 7) == 0 || strncmp(q, "union ", 6) == 0)) {
-      cmap_add(name, NULL);
-      // usable only through a pointer, like FILE*: an incomplete struct type
+      // usable only through a pointer, like sqlite3*: an incomplete struct type. C functions that take
+      // 'sqlite3 **' or 'struct sqlite3 *' get this same type, so sqlite3_open(":memory:", &db) type-checks
+      struct type_t* st = NULL;
       if (c_name_ok(p, name)) {
-        struct type_t* st = calloc(1, sizeof(struct type_t));
+        st = calloc(1, sizeof(struct type_t));
         st->kind = TY_STRUCT;
         st->name = strdup(name);
         st->name_len = (int)strlen(name);
         st->align = 1;
+        st->cspell = strdup(name);
         add_named_type(p, st->name, st->name_len, st);
       }
+      cmap_add(name, st);
+      struct cmap_t* tag = cmap_find(q);
+      if (st && tag && !tag->ty) tag->ty = st;
+      else if (st && !tag && !strchr(q, '(')) cmap_add(q, st);
     }
     return;
   }
+  if (t->kind == TY_STRUCT && !t->cspell) t->cspell = strdup(name);
   cmap_add(name, t);
   if (c_name_ok(p, name) && t->kind != TY_VOID) add_named_type(p, strdup(name), (int)strlen(name), t);
 }
@@ -3893,6 +4201,28 @@ static void c_enum(struct parser_t* p, struct json_t* d) {
   }
 }
 
+// C functions we saw but can't call yet, and why: shown instead of a plain "undeclared function"
+static struct { char* name; const char* why; } cskip[4096];
+static int ncskip;
+
+static void c_skip(const char* name, const char* why) {
+  if (ncskip < 4096) { cskip[ncskip].name = strdup(name); cskip[ncskip].why = why; ncskip++; }
+}
+
+static const char* c_skip_reason(const char* name, int len) {
+  for (int i = ncskip - 1; i >= 0; i--) if (name_eq(cskip[i].name, (int)strlen(cskip[i].name), name, len)) return cskip[i].why;
+  return NULL;
+}
+
+// "const V" -> "V": a struct type we can write to through a pointer
+static void c_strip_qualifiers(char* t) {
+  for (;;) {
+    if (strncmp(t, "const ", 6) == 0) memmove(t, t + 6, strlen(t + 6) + 1);
+    else if (strncmp(t, "volatile ", 9) == 0) memmove(t, t + 9, strlen(t + 9) + 1);
+    else break;
+  }
+}
+
 // a parameter or return type we can write in the C helper as "<type> <name>"
 static int c_simple_spelling(const char* q) {
   return q && !strchr(q, '(') && !strchr(q, '[');
@@ -3900,9 +4230,9 @@ static int c_simple_spelling(const char* q) {
 
 static void c_function(struct parser_t* p, struct json_t* d) {
   const char* name = jstr(d, "name");
-  if (!c_name_ok(p, name)) return;
+  if (!c_name_ok_beside(p, name, 1)) return;
   const char* sc = jstr(d, "storageClass");
-  int is_static = sc && strcmp(sc, "static") == 0;   // header-only helper: no symbol to call, so it needs a C helper
+  int is_static = (sc && strcmp(sc, "static") == 0) || jtrue(d, "inline");   // header-only (static / inline): no symbol to call, so it needs a C helper
 
   // return type: everything before the parameter list in "ret (params)"
   const char* q = jstr(jget(d, "type"), "qualType");
@@ -3917,11 +4247,22 @@ static void c_function(struct parser_t* p, struct json_t* d) {
   if (open <= 0) return;
   char rt[512];
   snprintf(rt, sizeof rt, "%.*s", open, q);
+  // a function that returns a function pointer: "int (*(const BIO_METHOD *))(BIO *, int)" returns "int (*)(BIO *, int)"
+  const char* fp = strstr(q, "(*(");
+  if (fp && fp - q < open) {
+    int dd = 0, j = -1;
+    for (int i = (int)(fp - q) + 2; i < len; i++) {
+      if (q[i] == '(') dd++;
+      else if (q[i] == ')' && --dd == 0) { j = i; break; }
+    }
+    if (j > 0 && q[j + 1] == ')') snprintf(rt, sizeof rt, "%.*s(*)%.*s", (int)(fp - q), q, len - (j + 2), q + j + 2);
+  }
   while (strlen(rt) > 0 && rt[strlen(rt) - 1] == ' ') rt[strlen(rt) - 1] = '\0';
   struct type_t* ret = c_type(rt);
-  if (!ret || ret->kind == TY_ARRAY) return;
+  if (!ret || ret->kind == TY_ARRAY) { c_skip(name, "its return type isn't supported by nullC yet (long double, or a type C can only point at)"); return; }
   int sret = ret->kind == TY_STRUCT;
-  if (sret && !ret->complete) return;
+  if (sret && !ret->complete) { c_skip(name, "it returns a struct nullC can't see inside (it is only declared in the header)"); return; }
+  c_strip_qualifiers(rt);   // 'const V f()' returns a V
   int wrap = is_static || sret;
 
   struct type_t* params[32];
@@ -3931,11 +4272,11 @@ static void c_function(struct parser_t* p, struct json_t* d) {
   for (int i = 0; inner && i < inner->n; i++) {
     struct json_t* a = inner->items[i];
     if (!jstr(a, "kind") || strcmp(jstr(a, "kind"), "ParmVarDecl") != 0) continue;
-    if (np == 32) return;
+    if (np == 32) { c_skip(name, "it has more than 32 parameters"); return; }
     struct type_t* t = c_type_of(a);
-    if (!t || t->kind == TY_VOID) return;
+    if (!t || t->kind == TY_VOID) { c_skip(name, "one of its parameter types isn't supported by nullC yet (long double, or a type C can only point at)"); return; }
     if (t->kind == TY_STRUCT) {
-      if (!t->complete) return;
+      if (!t->complete) { c_skip(name, "it takes a struct nullC can't see inside (it is only declared in the header)"); return; }
       wrap = 1;
     }
     if (t->kind == TY_ARRAY) t = ptr_to(t->base);
@@ -3946,16 +4287,23 @@ static void c_function(struct parser_t* p, struct json_t* d) {
   char* def = NULL;
   if (wrap) {
     // the C helper: structs come in as pointers, a struct result goes out through one
-    if (jtrue(d, "variadic") || !c_simple_spelling(rt)) return;
-    for (int i = 0; i < np; i++) if (!c_simple_spelling(pspell[i])) return;
+    if (jtrue(d, "variadic")) { c_skip(name, "it takes a struct by value together with '...', which nullC can't call yet"); return; }
+    // a type C can't write before a name, like 'int (*)(int)', is spelled __typeof__(int (*)(int))
     char b[8192];
     int n = 0;
     if (sret) n += snprintf(b + n, sizeof b - n, "void __nullc_w_%s(%s* r", name, rt);
-    else n += snprintf(b + n, sizeof b - n, "%s __nullc_w_%s(", rt, name);
+    else if (c_simple_spelling(rt)) n += snprintf(b + n, sizeof b - n, "%s __nullc_w_%s(", rt, name);
+    else n += snprintf(b + n, sizeof b - n, "__typeof__(%s) __nullc_w_%s(", rt, name);
     for (int i = 0; i < np; i++) {
       const char* sep = (i || sret) ? ", " : "";
-      if (params[i]->kind == TY_STRUCT) n += snprintf(b + n, sizeof b - n, "%s%s const* a%d", sep, pspell[i], i);
-      else n += snprintf(b + n, sizeof b - n, "%s%s a%d", sep, pspell[i], i);
+      if (params[i]->kind == TY_STRUCT) {
+        char ps[512];
+        snprintf(ps, sizeof ps, "%s", pspell[i]);
+        c_strip_qualifiers(ps);
+        n += snprintf(b + n, sizeof b - n, "%s%s const* a%d", sep, ps, i);
+      }
+      else if (c_simple_spelling(pspell[i])) n += snprintf(b + n, sizeof b - n, "%s%s a%d", sep, pspell[i], i);
+      else n += snprintf(b + n, sizeof b - n, "%s__typeof__(%s) a%d", sep, pspell[i], i);
     }
     if (np == 0 && !sret) n += snprintf(b + n, sizeof b - n, "void");
     if (sret) n += snprintf(b + n, sizeof b - n, ") { *r = %s(", name);
@@ -4047,6 +4395,8 @@ static double mx_atom(struct mexpr_t* m) {
     char* end;
     double v;
     if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) v = (double)strtoull(s, &end, 16);
+    else if (s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) v = (double)strtoull(s + 2, &end, 2);
+    else if (s[0] == '0' && isnumber_(s[1]) && !strpbrk(s, ".eE")) v = (double)strtoull(s, &end, 8);   // 0755 is octal
     else {
       unsigned long long iv = strtoull(s, &end, 10);
       if (*end == '.' || *end == 'e' || *end == 'E') { v = strtod(s, &end); m->is_float = 1; }
@@ -4126,6 +4476,18 @@ static double mx_or(struct mexpr_t* m) {
   }
 }
 
+// 42, (42), -42, 0x2A, 052, 42L: one literal, maybe negated and in parens (not -1u, which wraps)
+static int c_plain_int(const char* v) {
+  int neg = 0, depth = 0;
+  while (*v == ' ' || *v == '(') { if (*v == '(') depth++; v++; }
+  if (*v == '-') { neg = 1; v++; }
+  while (*v == ' ' || *v == '(') { if (*v == '(') depth++; v++; }
+  if (!isnumber_(*v)) return 0;
+  while (my_isalnum(*v)) { if (neg && (*v == 'u' || *v == 'U')) return 0; v++; }
+  while (*v == ' ' || *v == ')') { if (*v == ')') depth--; v++; }
+  return *v == '\0' && depth == 0;
+}
+
 static void c_macros(struct parser_t* p, const char* text) {
   // two passes, so a macro can use one defined after it
   for (int pass = 0; pass < 2; pass++) {
@@ -4153,7 +4515,9 @@ static void c_macros(struct parser_t* p, const char* text) {
             mx_ws(&m);
             if (m.ok && *m.s == '\0') {
               if (m.is_float) c_add_const(p, name, 0, 1, v);
-              else if (v >= -9.3e18 && v <= 9.3e18) c_add_const(p, name, (long long)v, 0, 0);
+              // integers: only a plain number here. Anything with operators, names, unsigned wrap-around or
+              // more than 53 bits goes to clang's probe, which knows C's integer rules exactly
+              else if (c_plain_int(val) && v > -9007199254740992.0 && v < 9007199254740992.0) c_add_const(p, name, (long long)v, 0, 0);
             }
           }
         }
@@ -4185,6 +4549,552 @@ static char* wrap_headers[MAX_IMPORTS];
 static char* wrap_dirs[MAX_IMPORTS];
 static int nwrap_headers;
 
+//==== C macros clang has to look at =====================================================
+// the small evaluator above only knows numbers. For everything else, nullC writes a probe file and lets clang
+// say what each macro is:
+//   enum { e = (M) };                     an integer constant (casts, sizeof, CLOCKS_PER_SEC...)
+//   __auto_type v = (M);                  a value, and its type (RAYWHITE, "strings", stdout...)
+//   __typeof__(M)* a = &(M);              something you can assign to (errno)
+//   typedef M t;                          a type (#define Bool int)
+// then registers constants, aliases, types, or tiny C helpers that return the value.
+
+static int c_macro_probe_ok(const char* v) {
+  // only whole expressions: balanced brackets, no ';', no top-level ',', not empty,
+  // and not a bare { initializer } (inside the probe's parens it would turn into a GNU statement expression)
+  while (*v == ' ' || *v == '\t') v++;
+  if (*v == '{') return 0;
+  int depth = 0, any = 0;
+  for (const char* c = v; *c; c++) {
+    if (*c == '"' || *c == '\'') {
+      char q = *c++;
+      while (*c && *c != q) { if (*c == '\\' && c[1]) c++; c++; }
+      if (!*c) return 0;
+      any = 1;
+      continue;
+    }
+    if (*c == '{' && depth == 0) {              // (Color){ 1, 2, 3 } is fine, a bare initializer list is not
+      const char* b = c;
+      while (b > v && (b[-1] == ' ' || b[-1] == '\t')) b--;
+      if (b == v || b[-1] != ')') return 0;
+    }
+    if (*c == '(' || *c == '[' || *c == '{') depth++;
+    else if (*c == ')' || *c == ']' || *c == '}') { if (--depth < 0) return 0; }
+    else if (*c == ';' || *c == '#' || *c == '\\') return 0;
+    else if (*c == ',' && depth == 0) return 0;
+    if (*c != ' ' && *c != '\t') any = 1;
+  }
+  return depth == 0 && any;
+}
+
+// the expression under parens and implicit casts
+static struct json_t* c_probe_core(struct json_t* e) {
+  while (e) {
+    const char* k = jstr(e, "kind");
+    if (!k) return e;
+    if (strcmp(k, "ParenExpr") && strcmp(k, "ImplicitCastExpr")) return e;
+    struct json_t* in = jget(e, "inner");
+    if (!in || in->type != J_ARR || in->n != 1) return e;
+    e = in->items[0];
+  }
+  return e;
+}
+
+static struct json_t* c_probe_first(struct json_t* o, const char* kind) {
+  if (!o || o->type != J_OBJ) return NULL;
+  const char* k = jstr(o, "kind");
+  if (k && strcmp(k, kind) == 0) return o;
+  struct json_t* in = jget(o, "inner");
+  for (int i = 0; in && in->type == J_ARR && i < in->n; i++) {
+    struct json_t* r = c_probe_first(in->items[i], kind);
+    if (r) return r;
+  }
+  return NULL;
+}
+
+static int c_probe_has(struct json_t* o, const char* key, const char* val) {
+  if (!o || o->type != J_OBJ) return 0;
+  const char* v = jstr(o, key);
+  if (v && strcmp(v, val) == 0) return 1;
+  struct json_t* in = jget(o, "inner");
+  for (int i = 0; in && in->type == J_ARR && i < in->n; i++) if (c_probe_has(in->items[i], key, val)) return 1;
+  return 0;
+}
+
+static struct json_t* c_probe_var(struct json_t* o, const char* name) {
+  if (!o || o->type != J_OBJ) return NULL;
+  const char* k = jstr(o, "kind");
+  const char* n = jstr(o, "name");
+  if (k && n && strcmp(k, "VarDecl") == 0 && strcmp(n, name) == 0) return o;
+  struct json_t* in = jget(o, "inner");
+  for (int i = 0; in && in->type == J_ARR && i < in->n; i++) {
+    struct json_t* r = c_probe_var(in->items[i], name);
+    if (r) return r;
+  }
+  return NULL;
+}
+
+static void c_add_getter(struct parser_t* p, const char* name, struct type_t* t, const char* spell, int lvalue) {
+  if (!c_name_ok(p, name) || p->nfuncs == MAX_FUNCS) return;
+  char b[1024];
+  int sret = !lvalue && t->kind == TY_STRUCT;
+  int n;
+  if (lvalue) n = snprintf(b, sizeof b, "__typeof__(%s)* __nullc_w_%s(void) { return &(%s); }\n", name, name, name);
+  else if (sret) n = snprintf(b, sizeof b, "void __nullc_w_%s(%s* r) { *r = (%s); }\n", name, spell, name);
+  else n = snprintf(b, sizeof b, "%s __nullc_w_%s(void) { return (%s); }\n", spell, name, name);
+  if (n >= (int)sizeof b) return;
+  struct func_t* f = &p->funcs[p->nfuncs++];
+  memset(f, 0, sizeof(*f));
+  f->name = strdup(name);
+  f->len = (int)strlen(name);
+  f->ret = lvalue ? ptr_to(t) : t;
+  f->is_extern = 1;
+  f->wrap = 1;
+  f->sret = sret;
+  f->getter = lvalue ? 2 : 1;
+  f->wrap_def = strdup(b);
+  f->src = err_src;
+  f->file = err_file;
+}
+
+static int clang_cached(const char* base, const char* src, const char* out, const char* err);
+
+static void c_macro_probes(struct parser_t* p, const char* macros, const char* cfile, const char* header,
+                           const char* cc, const char* dir, const char* cflags) {
+  if (!macros) return;
+  // the macros nothing else understood
+  char** names = NULL;
+  int nn = 0, cap = 0;
+  for (const char* line = macros; line && *line; ) {
+    const char* next = strchr(line, '\n');
+    int ll = next ? (int)(next - line) : (int)strlen(line);
+    if (ll > 8 && strncmp(line, "#define ", 8) == 0) {
+      const char* nm = line + 8;
+      const char* e = nm;
+      while (my_isalnum(*e)) e++;
+      int nl = (int)(e - nm);
+      if (*e == ' ' && nl > 0 && nm[0] != '_' && nl < 200) {
+        char name[256], val[4096];
+        snprintf(name, sizeof name, "%.*s", nl, nm);
+        snprintf(val, sizeof val, "%.*s", ll - (int)(e + 1 - line), e + 1);
+        if (c_name_ok(p, name) && c_macro_probe_ok(val)) {
+          if (nn == cap) { cap = cap ? cap * 2 : 256; names = realloc(names, cap * sizeof(char*)); }
+          names[nn++] = strdup(name);
+        }
+      }
+    }
+    line = next ? next + 1 : NULL;
+  }
+  if (nn == 0) { free(names); return; }
+
+  // two rounds: integer constants first (most macros, and cheap), then the other probes for what's left
+  struct json_t** pe = calloc(nn, sizeof *pe);
+  struct json_t** pv = calloc(nn, sizeof *pv);
+  struct json_t** pa = calloc(nn, sizeof *pa);
+  struct json_t** pt = calloc(nn, sizeof *pt);
+  char* done = calloc(nn, 1);
+  char* jfile = temp_path(".json");
+  for (int round = 0; round < 3; round++) {
+    FILE* f = fopen(cfile, "wb");
+    if (!f) break;
+    fprintf(f, "#include \"%s\"\n", header);
+    int any = 0;
+    for (int i = 0; i < nn; i++) {
+      const char* m = names[i];
+      if (done[i]) continue;
+      any = 1;
+      if (round == 0) fprintf(f, "enum { __nullc_pe_%d = (%s) };\n", i, m);
+      else if (round == 1)
+        fprintf(f, "void __nullc_pv_%d(void) { __auto_type __v = (%s); (void)__v; __typeof__(%s)* __a = &(%s); (void)__a; }\n", i, m, m, m);
+      else fprintf(f, "typedef %s __nullc_pt_%d;\n", m, i);
+    }
+    fclose(f);
+    if (!any) break;
+
+    char cmd[16384];
+    snprintf(cmd, sizeof cmd, "%s", cc ? cc : "clang");
+    append_arg(cmd, sizeof cmd, "-x");
+    append_arg(cmd, sizeof cmd, "c");
+    append_arg(cmd, sizeof cmd, "-fsyntax-only");
+    append_arg(cmd, sizeof cmd, "-ferror-limit=0");
+    append_arg(cmd, sizeof cmd, "-w");
+    append_arg(cmd, sizeof cmd, "-Xclang");
+    append_arg(cmd, sizeof cmd, "-ast-dump=json");
+    append_arg(cmd, sizeof cmd, "-Xclang");
+    append_arg(cmd, sizeof cmd, "-ast-dump-filter=__nullc_p");
+    append_arg(cmd, sizeof cmd, dir);
+    for (int i = 0; i < nfw_dirs; i++) append_arg(cmd, sizeof cmd, fw_dirs[i]);
+    if (cflags) { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " %s", cflags); }
+    char* efile = temp_path(".txt");
+    clang_cached(cmd, cfile, jfile, efile);     // errors are expected: most probes fail on purpose
+    char* json = read_file(jfile);
+    remove(cfile); remove(jfile); remove(efile); free(efile);
+    if (!json) break;
+
+    struct jreader_t r = { json, 0, strlen(json) };
+    for (;;) {
+      json_ws(&r);
+      if (r.pos >= r.len || json[r.pos] != '{') break;
+      struct json_t* d = json_value(&r);
+      const char* nm = jstr(d, "name");
+      if (!nm || strncmp(nm, "__nullc_p", 9) != 0 || !nm[9] || nm[10] != '_') continue;
+      int i = atoi(nm + 11);
+      if (i < 0 || i >= nn) continue;
+      if (nm[9] == 'e') pe[i] = d;
+      else if (nm[9] == 'v') { pv[i] = c_probe_var(d, "__v"); pa[i] = c_probe_var(d, "__a"); }
+      else if (nm[9] == 't') pt[i] = d;
+    }
+
+    if (round == 0) {
+      // an integer constant
+      for (int i = 0; i < nn; i++) {
+        struct json_t* ce = c_probe_first(pe[i], "ConstantExpr");
+        const char* val = jstr(ce, "value");
+        if (!val || jtrue(pe[i], "isInvalid") || c_probe_first(pe[i], "RecoveryExpr")) continue;
+        done[i] = 1;
+        const char* name = names[i];
+        if (!c_name_ok(p, name)) continue;
+        long long v = val[0] == '-' ? strtoll(val, NULL, 10) : (long long)strtoull(val, NULL, 10);
+        c_add_const(p, name, v, 0, 0);
+        struct type_t* ct = c_type_of(ce);
+        struct const_t* k = find_const(p, name, (int)strlen(name));
+        if (k && ct && ct->kind == TY_INT && ct->size == 8) k->cty = ct;
+      }
+    }
+    if (round == 1)    // a value: no need to ask whether it's a type
+      for (int i = 0; i < nn; i++)
+        if (!done[i] && pv[i] && !jtrue(pv[i], "isInvalid") && !c_probe_first(pv[i], "RecoveryExpr")) done[i] = 2;
+  }
+  free(jfile);
+
+  for (int i = 0; i < nn; i++) {
+    const char* name = names[i];
+    if (!c_name_ok(p, name)) continue;
+    if (done[i] == 1) continue;
+    struct json_t* v = pv[i];
+    if (v && !jtrue(v, "isInvalid") && !c_probe_first(v, "RecoveryExpr") && !c_probe_first(v, "StmtExpr")) {
+      struct json_t* vin = jget(v, "inner");
+      struct json_t* e = c_probe_core(vin && vin->type == J_ARR && vin->n > 0 ? vin->items[vin->n - 1] : NULL);
+      const char* ek = jstr(e, "kind");
+      // another name for a function or variable nullC already has
+      if (ek && strcmp(ek, "DeclRefExpr") == 0) {
+        struct json_t* rd = jget(e, "referencedDecl");
+        const char* rk = jstr(rd, "kind");
+        const char* rn = jstr(rd, "name");
+        if (rk && rn && strcmp(rk, "FunctionDecl") == 0) {
+          struct func_t* target = find_func(p, rn, (int)strlen(rn));
+          if (target && p->nfuncs < MAX_FUNCS && c_name_ok(p, name)) {
+            int ti = (int)(target - p->funcs);
+            struct func_t* f = &p->funcs[p->nfuncs++];
+            *f = *target;
+            f->name = strdup(name);
+            f->len = (int)strlen(name);
+            f->alias = ti + 1;
+            f->used = 0;
+          }
+          continue;
+        }
+        if (rk && rn && strcmp(rk, "VarDecl") == 0) {
+          struct var_t* g = find_global(p, rn, (int)strlen(rn));
+          if (g) { c_add_global(p, name, g->sym ? g->sym : rn, g->ty); continue; }
+        }
+      }
+      if (c_probe_has(e, "castKind", "FunctionToPointerDecay") && e == c_probe_core(e) && ek && strcmp(ek, "DeclRefExpr") == 0) continue;
+      struct type_t* t = c_type_of(v);
+      const char* spell = jstr(jget(v, "type"), "qualType");
+      if (!t || t->kind == TY_VOID || t->kind == TY_ARRAY || !spell) continue;
+      if (t->kind == TY_STRUCT && !t->complete) continue;
+      if (strstr(spell, "unnamed") || strstr(spell, "anonymous")) continue;
+      int arr = 0;
+      if (vin && vin->type == J_ARR && vin->n > 0) {
+        struct json_t* top = vin->items[vin->n - 1];
+        const char* ck = jstr(top, "castKind");
+        if (ck && (strcmp(ck, "ArrayToPointerDecay") == 0 || strcmp(ck, "FunctionToPointerDecay") == 0)) arr = 1;
+      }
+      int lvalue = !arr && !c_probe_first(v, "CompoundLiteralExpr") && pa[i] && !jtrue(pa[i], "isInvalid") && !c_probe_first(pa[i], "RecoveryExpr") && c_probe_has(pa[i], "opcode", "&");
+      char sp[512];
+      snprintf(sp, sizeof sp, "%s", spell);
+      c_strip_qualifiers(sp);
+      char tsp[600];
+      if (!c_simple_spelling(sp)) { snprintf(tsp, sizeof tsp, "__typeof__(%s)", sp); c_add_getter(p, name, t, tsp, lvalue); }
+      else c_add_getter(p, name, t, sp, lvalue);
+      continue;
+    }
+    // a type
+    if (pt[i] && !jtrue(pt[i], "isInvalid")) {
+      const char* q = jstr(jget(pt[i], "type"), "qualType");
+      struct type_t* t = q ? find_named_type(p, q, (int)strlen(q)) : NULL;   // keeps opaque types like pcre2_code_8
+      if (!t) t = c_type_of(pt[i]);
+      if (t && c_name_ok(p, name)) add_named_type(p, strdup(name), (int)strlen(name), t);
+    }
+  }
+  free(pe); free(pv); free(pa); free(pt); free(done);
+  for (int i = 0; i < nn; i++) free(names[i]);
+  free(names);
+}
+
+
+//==== struct layouts from clang =========================================================
+// nullC lays out plain structs itself, but C has bitfields, packed structs, #pragma pack, aligned fields and
+// anonymous unions. So clang is asked where every field of every imported struct really is:
+//   enum { y = __builtin_offsetof(struct X, field) };   enum { y = sizeof(struct X) };   ...
+// and, for bitfields, its record layout dump (-fdump-record-layouts-simple) gives their bit offsets.
+// A field nullC can't hold (long double, a bitfield inside an anonymous union) is left out; the struct
+// keeps its true size, so everything else in it still works.
+
+struct lay_f_t { struct field_t f; char path[512]; int didx; int bitw; long long off; int got; };
+struct lay_e_t { struct type_t* st; int top; char path[512]; int nf, capf; struct lay_f_t* fs;
+                 long long size, align, base; int got_size, got_align, got_base; };
+static struct lay_e_t* lay_es;
+static int nlay_es, caplay_es;
+
+static int lay_new_entry(struct type_t* st, int top, const char* path) {
+  if (nlay_es == caplay_es) { caplay_es = caplay_es ? caplay_es * 2 : 64; lay_es = realloc(lay_es, caplay_es * sizeof *lay_es); }
+  struct lay_e_t* e = &lay_es[nlay_es];
+  memset(e, 0, sizeof *e);
+  e->st = st;
+  e->top = top < 0 ? nlay_es : top;
+  snprintf(e->path, sizeof e->path, "%s", path);
+  return nlay_es++;
+}
+
+static void lay_add_field(int ei, const char* name, struct type_t* ty, int didx, int bitw) {
+  struct lay_e_t* e = &lay_es[ei];
+  if (e->nf == e->capf) { e->capf = e->capf ? e->capf * 2 : 8; e->fs = realloc(e->fs, e->capf * sizeof *e->fs); }
+  struct lay_f_t* f = &e->fs[e->nf++];
+  memset(f, 0, sizeof *f);
+  f->f.name = strdup(name);
+  f->f.len = (int)strlen(name);
+  f->f.ty = ty;
+  f->didx = didx;
+  f->bitw = bitw;
+  snprintf(f->path, sizeof f->path, "%s%s", e->path, name);
+}
+
+static int lay_unnamed_type(const char* q) {
+  return q && (strstr(q, "(unnamed") || strstr(q, "(anonymous"));
+}
+
+// the fields of one record (inanon: we are inside an anonymous struct/union member, whose fields belong to ei)
+static void lay_collect(int ei, struct json_t* decl, int inanon) {
+  struct json_t* inner = jget(decl, "inner");
+  struct json_t* prev = NULL;   // the nested record a following field uses
+  int didx = 0;
+  for (int i = 0; inner && i < inner->n; i++) {
+    struct json_t* f = inner->items[i];
+    const char* k = jstr(f, "kind");
+    if (!k) continue;
+    if (strcmp(k, "RecordDecl") == 0) { prev = f; continue; }
+    if (strcmp(k, "FieldDecl") != 0) continue;
+    int my = didx++;
+    const char* name = jstr(f, "name");
+    const char* q = jstr(jget(f, "type"), "qualType");
+    if (jtrue(f, "isBitfield")) {
+      if (!name || inanon || lay_es[ei].top != ei) continue;   // padding, or bits clang won't show us
+      struct json_t* ce = c_probe_first(f, "ConstantExpr");
+      const char* w = jstr(ce, "value");
+      struct type_t* t = c_type_of(f);
+      if (!w || !t || t->kind != TY_INT || atoi(w) <= 0 || atoi(w) > 64) continue;
+      lay_add_field(ei, name, t, my, atoi(w));
+      continue;
+    }
+    if (!name) {   // struct { union { int i; float f; }; }: its fields are the outer struct's
+      if (prev && lay_unnamed_type(q)) lay_collect(ei, prev, 1);
+      prev = NULL;
+      continue;
+    }
+    struct type_t* t = NULL;
+    if (prev && lay_unnamed_type(q) && !strchr(q, '[')) {   // struct { struct { int x; } inner; }
+      struct type_t* nst = calloc(1, sizeof(struct type_t));
+      nst->kind = TY_STRUCT;
+      nst->name = strdup(name);
+      nst->name_len = (int)strlen(name);
+      nst->align = 1;
+      nst->nfields = -1;
+      char path[1100];
+      snprintf(path, sizeof path, "%s%s.", lay_es[ei].path, name);
+      if (strlen(path) >= 500) continue;
+      int ni = lay_new_entry(nst, lay_es[ei].top, path);
+      lay_collect(ni, prev, 0);
+      t = nst;
+    }
+    else if (!lay_unnamed_type(q)) t = c_type_of(f);
+    prev = NULL;
+    if (!t || t->kind == TY_VOID) continue;
+    if (t->kind == TY_ARRAY && t->base->kind == TY_VOID) continue;
+    lay_add_field(ei, name, t, my, 0);
+  }
+}
+
+static void c_layouts(struct parser_t* p, int from, const char* header, const char* cfile, const char* cc, const char* dir, const char* cflags) {
+  (void)p;
+  nlay_es = 0;
+  for (int i = from; i < nlay_recs; i++) {
+    struct type_t* st = lay_recs[i].st;
+    if (!st->cspell) { if (st->nfields < 0) st->nfields = 0; continue; }   // no C name to ask about
+    int ei = lay_new_entry(st, -1, "");
+    lay_collect(ei, lay_recs[i].decl, 0);
+  }
+  if (nlay_es == 0) return;
+
+  FILE* f = fopen(cfile, "wb");
+  if (!f) return;
+  fprintf(f, "#include \"%s\"\n", header);
+  int bits = 0;
+  for (int i = 0; i < nlay_es; i++) {
+    struct lay_e_t* e = &lay_es[i];
+    const char* S = lay_es[e->top].st->cspell;
+    if (e->top == i) {
+      fprintf(f, "enum { __nullc_y%d_s = sizeof(%s) };\nenum { __nullc_y%d_a = _Alignof(%s) };\n", i, S, i, S);
+    } else {
+      char d[512];
+      snprintf(d, sizeof d, "%s", e->path);
+      d[strlen(d) - 1] = '\0';   // the trailing '.'
+      fprintf(f, "enum { __nullc_y%d_b = __builtin_offsetof(%s, %s) };\n", i, S, d);
+      fprintf(f, "enum { __nullc_y%d_s = sizeof(((%s*)0)->%s) };\n", i, S, d);
+      fprintf(f, "enum { __nullc_y%d_a = _Alignof(__typeof__(((%s*)0)->%s)) };\n", i, S, d);
+    }
+    for (int k = 0; k < e->nf; k++) {
+      if (e->fs[k].bitw) { bits = 1; continue; }
+      fprintf(f, "enum { __nullc_y%d_f%d = __builtin_offsetof(%s, %s) };\n", i, k, S, e->fs[k].path);
+    }
+  }
+  fclose(f);
+
+  char cmd[16384];
+  snprintf(cmd, sizeof cmd, "%s", cc ? cc : "clang");
+  append_arg(cmd, sizeof cmd, "-x");
+  append_arg(cmd, sizeof cmd, "c");
+  append_arg(cmd, sizeof cmd, "-fsyntax-only");
+  append_arg(cmd, sizeof cmd, "-ferror-limit=0");
+  append_arg(cmd, sizeof cmd, "-w");
+  append_arg(cmd, sizeof cmd, "-Xclang");
+  append_arg(cmd, sizeof cmd, "-ast-dump=json");
+  append_arg(cmd, sizeof cmd, "-Xclang");
+  append_arg(cmd, sizeof cmd, "-ast-dump-filter=__nullc_y");
+  if (bits) { append_arg(cmd, sizeof cmd, "-Xclang"); append_arg(cmd, sizeof cmd, "-fdump-record-layouts-simple"); }
+  append_arg(cmd, sizeof cmd, dir);
+  for (int i = 0; i < nfw_dirs; i++) append_arg(cmd, sizeof cmd, fw_dirs[i]);
+  if (cflags) { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " %s", cflags); }
+  char* jfile = temp_path(".json");
+  char* efile = temp_path(".txt");
+  clang_cached(cmd, cfile, jfile, efile);
+  char* out = read_file(jfile);
+  remove(cfile); remove(jfile); remove(efile);
+  free(jfile); free(efile);
+
+  // record layout dumps first (bit offsets, by type name), then the JSON of the enum probes
+  struct dump_t { char* name; long long* offs; int n; };
+  struct dump_t* dumps = NULL;
+  int ndumps = 0, capdumps = 0;
+  size_t len = out ? strlen(out) : 0;
+  struct jreader_t r = { out ? out : "", 0, len };
+  while (r.pos < len) {
+    const char* at = out + r.pos;
+    if (strncmp(at, "*** Dumping AST Record Layout", 29) == 0) {
+      const char* ty = strstr(at, "\nType: ");
+      const char* fo = strstr(at, "FieldOffsets: [");
+      const char* endb = strstr(at, "]>");
+      if (!ty || !fo || !endb || fo > endb) break;
+      ty += 7;
+      const char* tye = strchr(ty, '\n');
+      if (ndumps == capdumps) { capdumps = capdumps ? capdumps * 2 : 64; dumps = realloc(dumps, capdumps * sizeof *dumps); }
+      struct dump_t* dd = &dumps[ndumps++];
+      dd->name = fmt_msg("%.*s", (int)(tye - ty), ty);
+      dd->n = 0;
+      dd->offs = NULL;
+      int capo = 0;
+      for (const char* c = fo + 15; c < endb; ) {
+        while (c < endb && (*c == ' ' || *c == ',')) c++;
+        if (c >= endb) break;
+        if (dd->n == capo) { capo = capo ? capo * 2 : 8; dd->offs = realloc(dd->offs, capo * sizeof(long long)); }
+        dd->offs[dd->n++] = strtoll(c, (char**)&c, 10);
+      }
+      r.pos = (size_t)(endb - out) + 2;
+      continue;
+    }
+    if (*at == '{') {
+      struct json_t* d = json_value(&r);
+      const char* nm = jstr(d, "name");
+      struct json_t* ce = c_probe_first(d, "ConstantExpr");
+      const char* val = jstr(ce, "value");
+      if (!nm || !val || strncmp(nm, "__nullc_y", 9) != 0 || c_probe_first(d, "RecoveryExpr")) continue;
+      char* us;
+      long i = strtol(nm + 9, &us, 10);
+      if (i < 0 || i >= nlay_es || *us != '_') continue;
+      struct lay_e_t* e = &lay_es[i];
+      long long v = strtoll(val, NULL, 10);
+      if (us[1] == 's') { e->size = v; e->got_size = 1; }
+      else if (us[1] == 'a') { e->align = v; e->got_align = 1; }
+      else if (us[1] == 'b') { e->base = v; e->got_base = 1; }
+      else if (us[1] == 'f') { long k = atol(us + 2); if (k >= 0 && k < e->nf) { e->fs[k].off = v; e->fs[k].got = 1; } }
+      continue;
+    }
+    const char* nl = strchr(at, '\n');
+    if (!nl) break;
+    r.pos = (size_t)(nl - out) + 1;
+  }
+
+  // fill the types in
+  for (int i = 0; i < nlay_es; i++) {
+    struct lay_e_t* e = &lay_es[i];
+    struct type_t* st = e->st;
+    if (!e->got_size || !e->got_align || (e->top != i && !e->got_base) || e->size <= 0) {
+      st->complete = 0; st->nfields = 0; st->size = 0; st->align = 1;
+      continue;
+    }
+    struct dump_t* dd = NULL;
+    for (int k = 0; k < ndumps && e->top == i; k++) if (strcmp(dumps[k].name, st->cspell) == 0) dd = &dumps[k];
+    st->size = (int)e->size;
+    st->align = (int)e->align;
+    st->fields = malloc(sizeof(struct field_t) * (e->nf ? e->nf : 1));
+    st->nfields = 0;
+    for (int k = 0; k < e->nf; k++) {
+      struct lay_f_t* lf = &e->fs[k];
+      struct field_t fd = lf->f;
+      if (lf->bitw) {
+        if (!dd || lf->didx >= dd->n) continue;
+        long long b = dd->offs[lf->didx];
+        fd.offset = (int)(b / 8);
+        fd.bit = (int)(b % 8);
+        fd.width = lf->bitw;
+        if (fd.offset + (fd.bit + fd.width + 7) / 8 > st->size) continue;
+      } else {
+        if (!lf->got) continue;
+        fd.offset = (int)(lf->off - (e->top == i ? 0 : e->base));
+        fd.bit = fd.width = 0;
+        if (fd.offset < 0) continue;
+      }
+      st->fields[st->nfields++] = fd;
+    }
+    st->complete = 1;
+  }
+  // a field whose own struct clang couldn't lay out goes; so does one that doesn't fit
+  for (int i = 0; i < nlay_es; i++) {
+    struct type_t* st = lay_es[i].st;
+    int n = 0;
+    for (int k = 0; k < st->nfields; k++) {
+      struct field_t* fd = &st->fields[k];
+      struct type_t* b = fd->ty;
+      while (b->kind == TY_ARRAY) b = b->base;
+      if (b->kind == TY_STRUCT && !b->complete) continue;
+      if (!fd->width && fd->offset + fd->ty->size > st->size) continue;
+      st->fields[n++] = *fd;
+    }
+    if (st->nfields > 0) st->nfields = n;
+  }
+  for (int k = 0; k < ndumps; k++) { free(dumps[k].name); free(dumps[k].offs); }
+  free(dumps);
+  free(out);
+}
+
+// function-like macros from the imported headers
+static char** cmacros;
+static int ncmacros, capcmacros;
+static int is_cmacro_fn(const char* name, int len) {
+  for (int i = ncmacros - 1; i >= 0; i--) if ((int)strlen(cmacros[i]) == len && strncmp(cmacros[i], name, len) == 0) return 1;
+  return 0;
+}
+
 static void import_c_header(struct parser_t* p, const char* header, int spos, int send) {
   char* cfile = temp_path(".c");
   char* jfile = temp_path(".json");
@@ -4199,15 +5109,31 @@ static void import_c_header(struct parser_t* p, const char* header, int spos, in
   int slash = last_slash(p->cur_path);
   if (slash >= 0) snprintf(dir, sizeof dir, "-I%.*s", slash, p->cur_path);
   else snprintf(dir, sizeof dir, "-I.");
-  if (nwrap_headers < MAX_IMPORTS) {
-    wrap_headers[nwrap_headers] = strdup(header);
-    wrap_dirs[nwrap_headers] = strdup(dir);
-    nwrap_headers++;
+  {
+    // the C helpers include each header once, by its real path, however many files import it and however it's spelled
+    char full[4096], real[4096];
+    const char* key = header;
+    int absolute = header[0] == '/' || header[0] == '\\' || (header[0] && header[1] == ':');
+    if (absolute || slash < 0) snprintf(full, sizeof full, "%s", header);
+    else snprintf(full, sizeof full, "%.*s/%s", slash, p->cur_path, header);
+#ifdef _WIN32
+    FILE* probe = fopen(full, "rb");
+    if (probe) { fclose(probe); if (_fullpath(real, full, sizeof real)) key = real; }
+#else
+    if (realpath(full, real)) key = real;
+#endif
+    int seen = 0;
+    for (int i = 0; i < nwrap_headers; i++) if (strcmp(wrap_headers[i], key) == 0) seen = 1;
+    if (!seen && nwrap_headers < MAX_IMPORTS) {
+      wrap_headers[nwrap_headers] = strdup(key);
+      wrap_dirs[nwrap_headers] = strdup(dir);
+      nwrap_headers++;
+    }
   }
 
   const char* cc = getenv("NULLC_CC");
   char cmd[16384];
-  const char* cflags = getenv("NULLC_CFLAGS");   // e.g. -I/opt/homebrew/include for libraries
+  const char* cflags = c_flags();   // e.g. -I/opt/homebrew/include for libraries
 
   // 1. the declarations, as JSON
   snprintf(cmd, sizeof cmd, "%s", cc ? cc : "clang");
@@ -4253,6 +5179,8 @@ static void import_c_header(struct parser_t* p, const char* header, int spos, in
   struct jreader_t r = { json, 0, strlen(json) };
   struct json_t* root = json_value(&r);
   struct json_t* decls = jget(root, "inner");
+  // types first; then clang lays the structs out; then the functions and variables that use them
+  int first_rec = nlay_recs;
   for (int i = 0; decls && i < decls->n; i++) {
     struct json_t* d = decls->items[i];
     const char* k = jstr(d, "kind");
@@ -4260,11 +5188,669 @@ static void import_c_header(struct parser_t* p, const char* header, int spos, in
     if (strcmp(k, "RecordDecl") == 0) c_struct(p, d, NULL, NULL);
     else if (strcmp(k, "TypedefDecl") == 0) c_typedef(p, d);
     else if (strcmp(k, "EnumDecl") == 0) c_enum(p, d);
-    else if (strcmp(k, "FunctionDecl") == 0) c_function(p, d);
+  }
+  if (!getenv("NULLC_NO_CLANG_LAYOUT")) c_layouts(p, first_rec, header, cfile, cc, dir, cflags);
+  else for (int i = first_rec; i < nlay_recs; i++) if (lay_recs[i].st->nfields < 0) lay_recs[i].st->nfields = 0;
+  for (int i = 0; decls && i < decls->n; i++) {
+    struct json_t* d = decls->items[i];
+    const char* k = jstr(d, "kind");
+    if (!k || jtrue(d, "isImplicit")) continue;
+    if (strcmp(k, "FunctionDecl") == 0) c_function(p, d);
     else if (strcmp(k, "VarDecl") == 0) c_variable(p, d);
   }
   if (macros) c_macros(p, macros);
+  if (macros && !getenv("NULLC_NO_MACRO_PROBES")) c_macro_probes(p, macros, cfile, header, cc, dir, cflags);
+  for (const char* line = macros; line && *line; ) {   // function-like macros, typed later at each call
+    const char* next = strchr(line, '\n');
+    if (strncmp(line, "#define ", 8) == 0) {
+      const char* nm = line + 8;
+      const char* e = nm;
+      while (my_isalnum(*e)) e++;
+      if (*e == '(' && e > nm && nm[0] != '_' && !is_cmacro_fn(nm, (int)(e - nm))) {
+        if (ncmacros == capcmacros) { capcmacros = capcmacros ? capcmacros * 2 : 256; cmacros = realloc(cmacros, capcmacros * sizeof(char*)); }
+        cmacros[ncmacros++] = fmt_msg("%.*s", (int)(e - nm), nm);
+      }
+    }
+    line = next ? next + 1 : NULL;
+  }
+
+  // NULLC_IMPORT_REPORT=file: what this header gave nullC, and what it couldn't (for measuring coverage)
+  const char* rep = getenv("NULLC_IMPORT_REPORT");
+  FILE* rf = rep ? fopen(rep, "a") : NULL;
+  if (rf) {
+    for (int i = 0; decls && i < decls->n; i++) {
+      struct json_t* d = decls->items[i];
+      const char* k = jstr(d, "kind");
+      const char* nm = jstr(d, "name");
+      if (!k || !nm || !*nm || jtrue(d, "isImplicit")) continue;
+      int nl = (int)strlen(nm);
+      if (strcmp(k, "FunctionDecl") == 0) {
+        const char* why = c_skip_reason(nm, nl);
+        struct func_t* ff = find_func(p, nm, nl);
+        fprintf(rf, "F %s %s\n", nm, ff ? "ok" : why ? why : "skip");
+        struct json_t* pin = jget(d, "inner");
+        for (int k = 0, pi = 0; ff && !ff->wrap && pin && k < pin->n; k++) {
+          const char* pk = jstr(pin->items[k], "kind");
+          if (!pk || strcmp(pk, "ParmVarDecl") != 0) continue;
+          const char* q = jstr(jget(pin->items[k], "type"), "desugaredQualType");
+          if (!q) q = jstr(jget(pin->items[k], "type"), "qualType");
+          if (q && strstr(q, "(*)") && pi < ff->nparams)
+            fprintf(rf, "FP %s %s %s\n", nm, is_fnptr(ff->params[pi]) ? "typed" : "void", q);
+          pi++;
+        }
+      } else if (strcmp(k, "VarDecl") == 0) {
+        fprintf(rf, "V %s %s\n", nm, find_global(p, nm, nl) ? "ok" : "skip");
+      } else if (strcmp(k, "RecordDecl") == 0 && jtrue(d, "completeDefinition")) {
+        struct type_t* t = find_named_type(p, nm, nl);
+        fprintf(rf, "S %s %s\n", nm, t && t->complete ? "ok" : "opaque");
+      }
+    }
+    const char* line = macros;
+    while (line && *line) {
+      const char* next = strchr(line, '\n');
+      int ll = next ? (int)(next - line) : (int)strlen(line);
+      if (ll > 8 && strncmp(line, "#define ", 8) == 0) {
+        const char* nm = line + 8;
+        const char* e = nm;
+        while (my_isalnum(*e)) e++;
+        int nl = (int)(e - nm);
+        if (nl > 0 && nm[0] != '_') {
+          if (*e == '(') fprintf(rf, "FM %.*s skip\n", nl, nm);
+          else if (*e == ' ') {
+            int ok = find_const(p, nm, nl) || find_global(p, nm, nl) || find_func(p, nm, nl) || find_named_type(p, nm, nl);
+            fprintf(rf, "M %.*s %s\n", nl, nm, ok ? "ok" : "skip");
+            struct func_t* g = find_func(p, nm, nl);
+            struct var_t* gv = find_global(p, nm, nl);
+            if (g && g->getter) fprintf(rf, "G %.*s %d %s\n", nl, nm, g->getter, type_name(g->getter == 2 ? g->ret->base : g->ret));
+            else if (g && g->alias) fprintf(rf, "A %.*s %d\n", nl, nm, g->nparams);
+            else if (gv) fprintf(rf, "GV %.*s %s\n", nl, nm, type_name(gv->ty));
+            else if (find_const(p, nm, nl)) fprintf(rf, "C %.*s %s\n", nl, nm, find_const(p, nm, nl)->is_float ? "f" : "i");
+          }
+        }
+      }
+      line = next ? next + 1 : NULL;
+    }
+    fclose(rf);
+  }
 }
+
+//==== a cache for clang's answers =======================================================
+// asking clang about macros costs a header parse each time. The answers only change when a header does, so
+// they are kept in ~/.cache/nullc (NULLC_CACHE=dir to move it, NULLC_CACHE=off to turn it off), each with
+// the list of every file clang read and its time and size: a changed header means asking again.
+
+static unsigned long long fnv(unsigned long long h, const char* s, size_t n) {
+  for (size_t i = 0; i < n; i++) { h ^= (unsigned char)s[i]; h *= 1099511628211ULL; }
+  return h;
+}
+
+static const char* cache_dir(void) {
+  static int done = 0;
+  static char dir[4096];
+  if (done) return dir[0] ? dir : NULL;
+  done = 1;
+  const char* e = getenv("NULLC_CACHE");
+  if (e && strcmp(e, "off") == 0) return NULL;
+  if (e && *e) snprintf(dir, sizeof dir, "%s", e);
+  else {
+#ifdef _WIN32
+    const char* base = getenv("LOCALAPPDATA");
+    if (!base) return NULL;
+    snprintf(dir, sizeof dir, "%s\\nullc", base);
+#else
+    const char* xdg = getenv("XDG_CACHE_HOME");
+    const char* home = getenv("HOME");
+    if (xdg && *xdg) snprintf(dir, sizeof dir, "%s/nullc", xdg);
+    else if (home && *home) snprintf(dir, sizeof dir, "%s/.cache/nullc", home);
+    else return NULL;
+#endif
+  }
+  // make it (and its parent, for ~/.cache)
+  char tmp[4096];
+  snprintf(tmp, sizeof tmp, "%s", dir);
+  for (char* c = tmp + 1; *c; c++) {
+    if (*c == '/' || *c == '\\') {
+      char k = *c; *c = '\0';
+#ifdef _WIN32
+      _mkdir(tmp);
+#else
+      mkdir(tmp, 0755);
+#endif
+      *c = k;
+    }
+  }
+#ifdef _WIN32
+  _mkdir(tmp);
+#else
+  mkdir(tmp, 0755);
+#endif
+  struct stat st;
+  if (stat(dir, &st) != 0) { dir[0] = '\0'; return NULL; }
+  return dir;
+}
+
+static int file_sig(const char* path, long long* mtime, long long* size) {
+  struct stat st;
+  if (stat(path, &st) != 0) return 0;
+  *mtime = (long long)st.st_mtime;
+  *size = (long long)st.st_size;
+  return 1;
+}
+
+static int copy_file(const char* from, const char* to) {
+  FILE* a = fopen(from, "rb");
+  if (!a) return 0;
+  FILE* b = fopen(to, "wb");
+  if (!b) { fclose(a); return 0; }
+  char buf[65536];
+  size_t n;
+  while ((n = fread(buf, 1, sizeof buf, a)) > 0) fwrite(buf, 1, n, b);
+  fclose(a);
+  return fclose(b) == 0;
+}
+
+// is every file this answer came from unchanged?
+static int cache_deps_ok(const char* depfile) {
+  FILE* f = fopen(depfile, "rb");
+  if (!f) return 0;
+  char line[8192];
+  int ok = 1;
+  while (ok && fgets(line, sizeof line, f)) {
+    long long mt, sz, mt2, sz2;
+    int at = 0;
+    if (sscanf(line, "%lld %lld %n", &mt, &sz, &at) != 2 || at == 0) { ok = 0; break; }
+    char* path = line + at;
+    size_t n = strlen(path);
+    while (n > 0 && (path[n - 1] == '\n' || path[n - 1] == '\r')) path[--n] = '\0';
+    if (!file_sig(path, &mt2, &sz2) || mt != mt2 || sz != sz2) ok = 0;
+  }
+  fclose(f);
+  return ok;
+}
+
+// clang's make-style dependency list -> "mtime size path" lines
+static void cache_write_deps(const char* dfile, const char* out, const char* skip) {
+  char* d = read_file(dfile);
+  if (!d) return;
+  FILE* f = fopen(out, "wb");
+  if (!f) { free(d); return; }
+  char* s = strchr(d, ':');   // after "target:"
+  s = s ? s + 1 : d;
+  char path[4096];
+  while (*s) {
+    while (*s == ' ' || *s == '\t' || *s == '\n' || *s == '\r' || (*s == '\\' && (s[1] == '\n' || s[1] == '\r'))) s++;
+    if (!*s) break;
+    int n = 0;
+    while (*s && *s != ' ' && *s != '\t' && *s != '\n' && *s != '\r' && n < (int)sizeof path - 1) {
+      if (*s == '\\' && s[1] == ' ') { path[n++] = ' '; s += 2; continue; }
+      if (*s == '\\' && (s[1] == '\n' || s[1] == '\r')) break;
+      path[n++] = *s++;
+    }
+    path[n] = '\0';
+    long long mt, sz;
+    if (n && strcmp(path, skip) != 0 && file_sig(path, &mt, &sz)) fprintf(f, "%lld %lld %s\n", mt, sz, path);
+    while (*s && *s != ' ' && *s != '\t' && *s != '\n' && *s != '\r') s++;
+  }
+  fclose(f);
+  free(d);
+}
+
+// now and then, forget answers nobody asked for in two weeks
+static void cache_prune(const char* dir) {
+#ifndef _WIN32
+  char stamp[4200];
+  snprintf(stamp, sizeof stamp, "%s/last-prune", dir);
+  long long mt, sz;
+  time_t now = time(NULL);
+  if (file_sig(stamp, &mt, &sz) && now - mt < 24 * 3600) return;
+  FILE* f = fopen(stamp, "wb");
+  if (f) fclose(f);
+  DIR* d = opendir(dir);
+  if (!d) return;
+  struct dirent* e;
+  while ((e = readdir(d))) {
+    if (e->d_name[0] == '.' || strcmp(e->d_name, "last-prune") == 0) continue;
+    char path[4400];
+    snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+    struct stat st;
+    if (stat(path, &st) == 0 && now - st.st_atime > 14 * 24 * 3600 && now - st.st_mtime > 14 * 24 * 3600) remove(path);
+  }
+  closedir(d);
+#else
+  (void)dir;
+#endif
+}
+
+// run 'base src > out 2> err' through the cache; returns clang's exit code
+static int clang_cached(const char* base, const char* src, const char* out, const char* err) {
+  const char* dir = cache_dir();
+  char* text = read_file(src);
+  unsigned long long h = 14695981039346656037ULL;
+  h = fnv(h, "nullc-cache-1\n", 14);
+  h = fnv(h, base, strlen(base));
+  if (text) h = fnv(h, text, strlen(text));
+  free(text);
+  char co[4200], ce[4200], cd[4200], cr[4200];
+  if (dir) {
+    snprintf(co, sizeof co, "%s/%016llx.out", dir, h);
+    snprintf(ce, sizeof ce, "%s/%016llx.err", dir, h);
+    snprintf(cd, sizeof cd, "%s/%016llx.dep", dir, h);
+    snprintf(cr, sizeof cr, "%s/%016llx.rc", dir, h);
+    char* rc = read_file(cr);
+    if (rc && cache_deps_ok(cd) && copy_file(co, out) && copy_file(ce, err)) { int r = atoi(rc); free(rc); return r; }
+    free(rc);
+  }
+  char cmd[32768];
+  char* dfile = dir ? temp_path(".d") : NULL;
+  snprintf(cmd, sizeof cmd, "%s", base);
+  if (dfile) { append_arg(cmd, sizeof cmd, "-MD"); append_arg(cmd, sizeof cmd, "-MF"); append_arg(cmd, sizeof cmd, dfile); }
+  append_arg(cmd, sizeof cmd, src);
+  { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " > "); }
+  append_arg(cmd, sizeof cmd, out);
+  { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " 2> "); }
+  append_arg(cmd, sizeof cmd, err);
+  int r = run_command(cmd);
+  if (dfile) {
+    cache_prune(dir);
+    // a unique temp name per write, then rename: two nullc runs at once never see half a file
+    char tmp[4300];
+    snprintf(tmp, sizeof tmp, "%s.%d", cd, (int)getpid());   // (getpid is _getpid on Windows)
+    cache_write_deps(dfile, tmp, src);
+    remove(dfile);
+    if (copy_file(out, co) && copy_file(err, ce)) {
+      rename(tmp, cd);
+      FILE* f = fopen(cr, "wb");
+      if (f) { fprintf(f, "%d\n", r); fclose(f); }
+    } else remove(tmp);
+  }
+  return r;
+}
+
+//==== C function-like macros ============================================================
+// MIN(a, b) has no type until it's used. At each call nullC knows the argument types, so it asks clang what
+// MIN(int, double) gives, then calls a small generated C helper: double __nullc_w_MIN__m0(int a0, double a1)
+// { return MIN(a0, a1); }. With only number arguments and an integer result it becomes a constant instead.
+
+// a nullC type as C writes it, for the generated C; 0 if C can't name it
+static int c_spell(struct type_t* t, char* b, int cap) {
+  int n = 0;
+  if (t == ty_bool) n = snprintf(b, cap, "_Bool");
+  else if (t->kind == TY_INT) {
+    const char* nm = t->size == 1 ? (t->is_signed ? "signed char" : "unsigned char") :
+                     t->size == 2 ? (t->is_signed ? "short" : "unsigned short") :
+                     t->size == 4 ? (t->is_signed ? "int" : "unsigned int") : (t->is_signed ? "long long" : "unsigned long long");
+    n = snprintf(b, cap, "%s", nm);
+  }
+  else if (t->kind == TY_FLOAT) n = snprintf(b, cap, "%s", t->size == 4 ? "float" : "double");
+  else if (t->kind == TY_VOID) n = snprintf(b, cap, "void");
+  else if (t->kind == TY_STRUCT) { if (!t->cspell) return 0; n = snprintf(b, cap, "%s", t->cspell); }
+  else if (t->kind == TY_ARRAY) {
+    char e[512];
+    if (!c_spell(t->base, e, sizeof e)) return 0;
+    n = snprintf(b, cap, "__typeof__(%s[%d])", e, t->arr_len);
+  }
+  else if (t->kind == TY_PTR && t->base->kind == TY_FUNC) {
+    struct type_t* ft = t->base;
+    char r[512];
+    if (!c_spell(ft->base, r, sizeof r)) return 0;
+    n = snprintf(b, cap, "__typeof__(%s (*)(", r);
+    for (int i = 0; i < ft->nparams && n < cap; i++) {
+      char a[512];
+      if (!c_spell(ft->params[i], a, sizeof a)) return 0;
+      n += snprintf(b + n, cap - n, "%s%s", i ? ", " : "", a);
+    }
+    if (n < cap) n += snprintf(b + n, cap - n, "%s))", ft->variadic ? (ft->nparams ? ", ..." : "...") : (ft->nparams ? "" : "void"));
+  }
+  else if (t->kind == TY_PTR) {
+    if (t->base->kind == TY_INT && t->base->size == 1 && t->base != ty_bool) n = snprintf(b, cap, "char*");   // strings
+    else {
+      char bb[512];
+      if (!c_spell(t->base, bb, sizeof bb)) return 0;
+      n = snprintf(b, cap, "%s*", bb);
+    }
+  }
+  else return 0;
+  return n > 0 && n < cap;
+}
+
+struct cmacro_use_t { char* key; int func; int is_const; long long val; struct type_t* cty; int rawmask; };
+static struct cmacro_use_t* cmacro_uses;
+static int ncmacro_uses, capcmacro_uses;
+
+static void cm_cat(char* b, int cap, const char* f, ...) {
+  int n = (int)strlen(b);
+  va_list ap;
+  va_start(ap, f);
+  vsnprintf(b + n, cap - n, f, ap);
+  va_end(ap);
+}
+
+static char* cm_run(const char* file, const char* json_out, const char* err_out) {
+  const char* cc = getenv("NULLC_CC");
+  const char* cflags = c_flags();
+  char cmd[16384];
+  snprintf(cmd, sizeof cmd, "%s", cc ? cc : "clang");
+  append_arg(cmd, sizeof cmd, "-x");
+  append_arg(cmd, sizeof cmd, "c");
+  append_arg(cmd, sizeof cmd, "-fsyntax-only");
+  append_arg(cmd, sizeof cmd, "-Wno-everything");
+  if (json_out) {
+    append_arg(cmd, sizeof cmd, "-Xclang");
+    append_arg(cmd, sizeof cmd, "-ast-dump=json");
+    append_arg(cmd, sizeof cmd, "-Xclang");
+    append_arg(cmd, sizeof cmd, "-ast-dump-filter=__nullc_p");
+  }
+  for (int i = 0; i < nwrap_headers; i++) append_arg(cmd, sizeof cmd, wrap_dirs[i]);
+  for (int i = 0; i < nfw_dirs; i++) append_arg(cmd, sizeof cmd, fw_dirs[i]);
+  if (cflags) cm_cat(cmd, sizeof cmd, " %s", cflags);
+  char* jf = json_out ? NULL : temp_path(".json");
+  int rc = clang_cached(cmd, file, json_out ? json_out : jf, err_out);
+  if (jf) { remove(jf); free(jf); }
+  if (!json_out) return rc == 0 ? strdup("ok") : NULL;
+  return read_file(json_out);
+}
+
+// clang's first error, as one line
+static char* cm_first_error(const char* err_file) {
+  char* e = read_file(err_file);
+  if (!e) return NULL;
+  char* at = strstr(e, "error: ");
+  if (!at) { free(e); return NULL; }
+  at += 7;
+  char* nl = strchr(at, '\n');
+  if (nl) *nl = '\0';
+  char* r = strdup(at);
+  free(e);
+  return r;
+}
+
+struct cm_arg_t {
+  int raw;                 // a type or an unknown word: goes into the C as text
+  char text[1024];         // its C text (raw), or its C type (a value)
+  char word[256];          // a value that is a single name: maybe it's really a field name, like offsetof(T, b)
+  struct node_t* node;
+  struct type_t* ty;
+  int byref;               // a variable, field or array: the macro gets the real thing, through a pointer
+  int lit; long long litv;
+};
+
+// the C pieces for one way of reading the arguments; bit i of rawmask = value argument i is taken as a word
+struct cm_text_t { char key[8192], inv_probe[8192], inv_helper[8192], inv_lit[8192], plist_probe[8192], plist_helper[8192]; int nvals, all_lit; };
+
+static void cm_build(struct cm_text_t* t, const char* name, int len, struct cm_arg_t* args, int nargs, int rawmask) {
+  snprintf(t->key, sizeof t->key, "%.*s/%d(", len, name, rawmask);
+  snprintf(t->inv_probe, sizeof t->inv_probe, "%.*s(", len, name);
+  snprintf(t->inv_helper, sizeof t->inv_helper, "%.*s(", len, name);
+  snprintf(t->inv_lit, sizeof t->inv_lit, "%.*s(", len, name);
+  t->plist_probe[0] = t->plist_helper[0] = '\0';
+  t->nvals = 0;
+  t->all_lit = 1;
+  for (int k = 0, vi = 0; k < nargs; k++) {
+    const char* sep = k ? ", " : "";
+    struct cm_arg_t* a = &args[k];
+    int as_word = !a->raw && a->word[0] && (rawmask >> vi & 1);
+    if (!a->raw) vi++;
+    if (a->raw || as_word) {
+      const char* txt = a->raw ? a->text : a->word;
+      cm_cat(t->key, sizeof t->key, "%sR:%s", sep, txt);
+      cm_cat(t->inv_probe, sizeof t->inv_probe, "%s%s", sep, txt);
+      cm_cat(t->inv_helper, sizeof t->inv_helper, "%s%s", sep, txt);
+      cm_cat(t->inv_lit, sizeof t->inv_lit, "%s%s", sep, txt);
+      continue;
+    }
+    int i = t->nvals++;
+    cm_cat(t->key, sizeof t->key, "%s%s%s", sep, a->byref ? "&" : "", a->text);
+    if (a->byref) {   // FD_SET(fd, &set), getmaxyx(win, y, x): writes reach the nullC variable
+      cm_cat(t->plist_probe, sizeof t->plist_probe, "%s%s* a%d", i ? ", " : "", a->text, i);
+      cm_cat(t->plist_helper, sizeof t->plist_helper, "%s%s* a%d", i ? ", " : "", a->text, i);
+      cm_cat(t->inv_probe, sizeof t->inv_probe, "%s(*a%d)", sep, i);
+      cm_cat(t->inv_helper, sizeof t->inv_helper, "%s(*a%d)", sep, i);
+      t->all_lit = 0;
+      continue;
+    }
+    cm_cat(t->plist_probe, sizeof t->plist_probe, "%s%s const a%d", i ? ", " : "", a->text, i);
+    if (a->ty->kind == TY_STRUCT) {
+      cm_cat(t->plist_helper, sizeof t->plist_helper, "%s%s const* a%d", i ? ", " : "", a->text, i);
+      cm_cat(t->inv_helper, sizeof t->inv_helper, "%s(*a%d)", sep, i);
+    } else {
+      cm_cat(t->plist_helper, sizeof t->plist_helper, "%s%s a%d", i ? ", " : "", a->text, i);
+      cm_cat(t->inv_helper, sizeof t->inv_helper, "%sa%d", sep, i);
+    }
+    cm_cat(t->inv_probe, sizeof t->inv_probe, "%sa%d", sep, i);
+    if (a->lit) cm_cat(t->inv_lit, sizeof t->inv_lit, "%s(%lld)", sep, a->litv);
+    else t->all_lit = 0;
+  }
+  cm_cat(t->key, sizeof t->key, ")");
+  if (t->all_lit) cm_cat(t->key, sizeof t->key, " = %s", t->inv_lit);   // constants: one per set of numbers
+  cm_cat(t->inv_probe, sizeof t->inv_probe, ")");
+  cm_cat(t->inv_helper, sizeof t->inv_helper, ")");
+  cm_cat(t->inv_lit, sizeof t->inv_lit, ")");
+}
+
+// ask clang what this call is: 1 = it works (use filled in), 0 = not with these arguments (*why says why)
+static int cm_probe(struct parser_t* p, struct cm_text_t* t, struct cmacro_use_t* use, const char* name, int len,
+                    struct cm_arg_t* args, int nargs, int rawmask, int pos, int call_end, char** why) {
+  char* cfile = temp_path(".c");
+  char* jfile = temp_path(".json");
+  char* efile = temp_path(".txt");
+  FILE* f = fopen(cfile, "wb");
+  if (!f) report_at(pos, call_end, NULL, "cannot write a temporary file");
+  for (int i = 0; i < nwrap_headers; i++) fprintf(f, "#include \"%s\"\n", wrap_headers[i]);
+  // no parens around the call: a macro whose body is { ... } must not turn into a GNU ({ statement expression })
+  fprintf(f, "void __nullc_pf(%s) { __auto_type __v = %s; (void)__v; }\n", t->nvals ? t->plist_probe : "void", t->inv_probe);
+  if (t->all_lit) fprintf(f, "enum { __nullc_pe = (%s) };\n", t->inv_lit);
+  fclose(f);
+  char* json = cm_run(cfile, jfile, efile);
+  *why = cm_first_error(efile);
+  struct json_t* pe = NULL;
+  struct json_t* pv = NULL;
+  struct jreader_t r = { json ? json : "", 0, json ? strlen(json) : 0 };
+  for (;;) {
+    json_ws(&r);
+    if (r.pos >= r.len || r.s[r.pos] != '{') break;
+    struct json_t* d = json_value(&r);
+    const char* nm = jstr(d, "name");
+    if (nm && strcmp(nm, "__nullc_pe") == 0) pe = d;
+    if (nm && strcmp(nm, "__nullc_pf") == 0) pv = c_probe_var(d, "__v");
+  }
+  free(json);
+
+  struct json_t* ce = c_probe_first(pe, "ConstantExpr");
+  const char* val = jstr(ce, "value");
+  char rt[600];
+  struct type_t* ret = NULL;
+  int is_void = 0, ok = 1;
+  if (val && !c_probe_first(pe, "RecoveryExpr")) {
+    use->is_const = 1;
+    use->val = val[0] == '-' ? strtoll(val, NULL, 10) : (long long)strtoull(val, NULL, 10);
+    struct type_t* ct = c_type_of(ce);
+    if (ct && ct->kind == TY_INT && ct->size == 8) use->cty = ct;
+  }
+  else if (pv && !jtrue(pv, "isInvalid") && !c_probe_first(pv, "RecoveryExpr")) {
+    ret = c_type_of(pv);
+    const char* q = jstr(jget(pv, "type"), "qualType");
+    if (!ret || !q || ret->kind == TY_VOID || (ret->kind == TY_STRUCT && !ret->complete) || strstr(q, "unnamed"))
+      report_at(pos, call_end, NULL, "the C macro '%.*s' gives a '%s', which nullC can't hold", len, name, q ? q : "?");
+    if (ret->kind == TY_ARRAY) ret = ptr_to(ret->base);
+    char qq[512];
+    snprintf(qq, sizeof qq, "%s", q);
+    c_strip_qualifiers(qq);
+    if (c_simple_spelling(qq)) snprintf(rt, sizeof rt, "%s", qq);
+    else snprintf(rt, sizeof rt, "__typeof__(%s)", qq);
+  }
+  else {
+    // not a value: maybe a statement, like do { ... } while (0)
+    f = fopen(cfile, "wb");
+    for (int i = 0; i < nwrap_headers; i++) fprintf(f, "#include \"%s\"\n", wrap_headers[i]);
+    fprintf(f, "void __nullc_ps(%s) { %s; }\n", t->nvals ? t->plist_probe : "void", t->inv_probe);
+    fclose(f);
+    char* sj = cm_run(cfile, jfile, efile);
+    char* w2 = cm_first_error(efile);
+    if (sj && !w2) {
+      // g_return_if_fail(x) and friends would return from the C helper, not from your function: refuse them
+      struct jreader_t sr = { sj, 0, strlen(sj) };
+      json_ws(&sr);
+      struct json_t* body = sr.pos < sr.len ? json_value(&sr) : NULL;
+      // (a break inside the macro's own loop or do { } while (0) stays inside the macro: that's fine)
+      int loops = c_probe_first(body, "ForStmt") || c_probe_first(body, "WhileStmt") || c_probe_first(body, "DoStmt") ||
+                  c_probe_first(body, "SwitchStmt");
+      const char* jump = c_probe_first(body, "ReturnStmt") ? "return" : c_probe_first(body, "GotoStmt") ? "goto" :
+                         !loops && c_probe_first(body, "BreakStmt") ? "break" :
+                         !loops && c_probe_first(body, "ContinueStmt") ? "continue" : NULL;
+      if (jump) report_at(pos, call_end, fmt_msg("write it in nullC, e.g. if (!(x)) return;"),
+                          "the C macro '%.*s' uses '%s' to leave the function it's written in, which nullC can't do through a C helper", len, name, jump);
+      is_void = 1; ret = ty_void;
+    }
+    else { ok = 0; if (w2) *why = w2; }
+    free(sj);
+  }
+  remove(cfile); remove(jfile); remove(efile);
+  if (!ok) return 0;
+
+  if (!use->is_const) {
+    if (p->nfuncs == MAX_FUNCS) fail("too many functions");
+    char b[16384];
+    int n;
+    char* fname = fmt_msg("%.*s__m%d", len, name, ncmacro_uses);
+    int sret = ret->kind == TY_STRUCT;
+    const char* pl = t->nvals ? t->plist_helper : "";
+    if (is_void) n = snprintf(b, sizeof b, "void __nullc_w_%s(%s) { %s; }\n", fname, t->nvals ? pl : "void", t->inv_helper);
+    else if (sret) n = snprintf(b, sizeof b, "void __nullc_w_%s(%s* r%s%s) { *r = %s; }\n", fname, rt, t->nvals ? ", " : "", pl, t->inv_helper);
+    else n = snprintf(b, sizeof b, "%s __nullc_w_%s(%s) { return %s; }\n", rt, fname, t->nvals ? pl : "void", t->inv_helper);
+    if (n >= (int)sizeof b) fail("this C macro call is too long");
+    struct func_t* fn = &p->funcs[p->nfuncs++];
+    memset(fn, 0, sizeof(*fn));
+    fn->name = fname;
+    fn->len = (int)strlen(fname);
+    fn->ret = ret;
+    for (int k = 0, vi = 0; k < nargs; k++) {
+      if (args[k].raw) continue;
+      int as_word = args[k].word[0] && (rawmask >> vi & 1);
+      vi++;
+      if (!as_word) fn->params[fn->nparams++] = args[k].byref ? ptr_to(args[k].ty) : args[k].ty;
+    }
+    fn->is_extern = 1;
+    fn->wrap = 1;
+    fn->sret = sret;
+    fn->wrap_def = strdup(b);
+    fn->src = err_src;
+    fn->file = err_file;
+    use->func = (int)(fn - p->funcs);
+  }
+  return 1;
+}
+
+static struct node_t* cmacro_call(struct parser_t* p, const char* name, int len, int pos, int end) {
+  (void)end;
+  advance(p);   // (
+  struct cm_arg_t* args = calloc(32, sizeof(struct cm_arg_t));   // not static: MIN(a, MAX(b, c)) nests
+  int nargs = 0, nvals = 0;
+  while (p->curr.type != TOK_RPAREN) {
+    if (nargs == 32) fail("too many args (max 32)");
+    struct cm_arg_t* a = &args[nargs++];
+    memset(a, 0, sizeof *a);
+    if (is_type_start(p)) {   // offsetof(T, f), va_arg(ap, T): a type goes in as C text
+      int tp = p->curr.pos;
+      struct type_t* t = parse_type(p);
+      t = parse_array_suffix(p, t);
+      if (!c_spell(t, a->text, sizeof a->text)) report_at(tp, p->prev_end, NULL, "this type has no C name to pass to the C macro '%.*s'", len, name);
+      a->raw = 1;
+    }
+    else if (p->curr.type == TOK_IDENT && (peek(p).type == TOK_COMMA || peek(p).type == TOK_RPAREN) &&
+             !find_var(p, p->curr.name, p->curr.len) && !find_global(p, p->curr.name, p->curr.len) &&
+             !find_const(p, p->curr.name, p->curr.len) && !find_func(p, p->curr.name, p->curr.len)) {
+      // a word nullC doesn't know, like the field in offsetof(T, field): passed to C as written
+      snprintf(a->text, sizeof a->text, "%.*s", p->curr.len, p->curr.name);
+      a->raw = 1;
+      advance(p);
+    }
+    else {
+      int single = p->curr.type == TOK_IDENT && (peek(p).type == TOK_COMMA || peek(p).type == TOK_RPAREN);
+      if (single) snprintf(a->word, sizeof a->word, "%.*s", p->curr.len, p->curr.name);
+      struct node_t* e = parse_expr(p);
+      if (e->ty->kind == TY_VOID) fail_at(e, NULL, "a void value can't be passed to a C macro");
+      struct node_t* lv = NULL;
+      if (e->type == NODE_ADDR && e->left && e->left->ty->kind == TY_ARRAY) lv = e->left;   // an array, not decayed
+      else if (is_lvalue(e) && !(e->type == NODE_MEMBER && e->mwidth)) lv = e;
+      if (lv) {
+        struct node_t* addr = new_bin(lv, NULL, NODE_ADDR);
+        addr->ty = ptr_to(lv->ty);
+        addr->pos = e->pos; addr->end = e->end;
+        a->byref = 1;
+        e = addr;
+      }
+      struct type_t* t = a->byref ? lv->ty : e->ty;
+      if (t->kind == TY_ARRAY && !a->byref) t = ptr_to(t->base);
+      if (!c_spell(t, a->text, sizeof a->text)) {
+        char* tn = type_name(t);
+        report_at(e->pos, e->end, "pass a pointer, or a type that comes from C", "a '%s' has no C name to pass to the C macro '%.*s'", tn, len, name);
+      }
+      a->node = e;
+      a->ty = t;
+      if (e->type == NODE_NUM && !e->fixed && !e->big) { a->lit = 1; a->litv = e->num_val; }
+      nvals++;
+    }
+    if (p->curr.type != TOK_COMMA) break;
+    advance(p);
+  }
+  expect(p, TOK_RPAREN, "expected ')'");
+  int call_end = p->prev_end;
+
+  // the usual reading first; if C rejects it, names that are also nullC variables may really be field
+  // names (offsetof(Color, b) while a variable b exists): try those as plain words
+  int words = 0;
+  for (int k = 0, vi = 0; k < nargs; k++) if (!args[k].raw) { if (args[k].word[0]) words |= 1 << vi; vi++; }
+  struct cmacro_use_t* use = NULL;
+  int rawmask = 0;
+  static struct cm_text_t txt;
+  char* why = NULL;
+  for (int attempt = 0; attempt < 2 && !use; attempt++) {
+    rawmask = attempt ? words : 0;
+    if (attempt && !words) break;
+    cm_build(&txt, name, len, args, nargs, rawmask);
+    for (int i = 0; i < ncmacro_uses; i++) if (strcmp(cmacro_uses[i].key, txt.key) == 0) { use = &cmacro_uses[i]; break; }
+    if (use) break;
+    struct cmacro_use_t tmp;
+    memset(&tmp, 0, sizeof tmp);
+    tmp.func = -1;
+    char* w = NULL;
+    if (cm_probe(p, &txt, &tmp, name, len, args, nargs, rawmask, pos, call_end, &w)) {
+      if (ncmacro_uses == capcmacro_uses) { capcmacro_uses = capcmacro_uses ? capcmacro_uses * 2 : 64; cmacro_uses = realloc(cmacro_uses, capcmacro_uses * sizeof *cmacro_uses); }
+      tmp.key = strdup(txt.key);
+      tmp.rawmask = rawmask;
+      cmacro_uses[ncmacro_uses] = tmp;
+      use = &cmacro_uses[ncmacro_uses++];
+    } else if (!why) why = w;
+  }
+  if (!use) report_at(pos, call_end, why ? fmt_msg("clang says: %s", why) : NULL, "the C macro '%.*s' doesn't work with these arguments", len, name);
+
+  if (use->is_const) {
+    struct node_t* n = new_num(use->val);
+    if (use->cty) n->ty = use->cty;
+    n->pos = pos; n->end = call_end;
+    return n;
+  }
+  // the value arguments the helper takes
+  struct node_t* head = NULL;
+  struct node_t* tail = NULL;
+  int n = 0;
+  for (int k = 0, vi = 0; k < nargs; k++) {
+    if (args[k].raw) continue;
+    int as_word = args[k].word[0] && (use->rawmask >> vi & 1);
+    vi++;
+    if (as_word) continue;
+    struct node_t* a = args[k].node;
+    a->next = NULL;
+    if (!head) head = a; else tail->next = a;
+    tail = a;
+    n++;
+  }
+  struct func_t* fn = &p->funcs[use->func];
+  struct node_t* call = make_call(p, fn->name, fn->len, head, n, pos);
+  call->pos = pos; call->end = call_end;
+  return call;
+}
+
 //==============================================================================================================//
 //===============================================  LLVM EMITTER  ===============================================//
 //==============================================================================================================//
@@ -4612,6 +6198,48 @@ static char* ll_call(struct node_t* n) {
   return t;
 }
 
+// f(x) through a fn value
+static char* ll_callptr(struct node_t* n) {
+  struct type_t* ft = n->callee->ty->base;
+  char* fp = ll_val(n->callee, n->callee->ty);
+  if (n->where) {   // -debug: a null fn value stops with the line
+    char* c = ll_new_tmp();
+    char* bad = ll_new_label();
+    char* ok = ll_new_label();
+    out("  %s = icmp eq ptr %s, null\n", c, fp);
+    out("  br i1 %s, label %%%s, label %%%s\n", c, bad, ok);
+    ll_start_block(bad);
+    char* msg = fmt_msg("%s: called a null 'fn' value", n->where);
+    out("  call void @nullc.fail(ptr %s)\n  unreachable\n", ll_string(msg, (int)strlen(msg)));
+    ll_start_block(ok);
+  }
+  char args[4096], sig[2048];
+  args[0] = sig[0] = '\0';
+  int i = 0;
+  for (struct node_t* a = n->args; a != NULL; a = a->next, i++) {
+    struct type_t* pt;
+    if (i < ft->nparams) pt = ft->params[i];
+    else if (a->ty->kind == TY_INT && a->ty->size < 4) pt = ty_i32;
+    else if (a->ty->kind == TY_FLOAT) pt = ty_f64;
+    else pt = a->ty;
+    char* v = ll_val(a, pt);
+    char* piece = S("%s%s%s %s", i ? ", " : "", lt(pt), ll_ext(pt), v);
+    strncat(args, piece, sizeof(args) - strlen(args) - 1);
+  }
+  for (int k = 0; k < ft->nparams; k++) {
+    char* piece = S("%s%s", k ? ", " : "", lt(ft->params[k]));
+    strncat(sig, piece, sizeof(sig) - strlen(sig) - 1);
+  }
+  if (ft->variadic) strncat(sig, ft->nparams ? ", ..." : "...", sizeof(sig) - strlen(sig) - 1);
+  if (ft->base->kind == TY_VOID) {
+    out("  call void (%s) %s(%s)\n", sig, fp, args);
+    return NULL;
+  }
+  char* t = ll_new_tmp();
+  out("  %s = call%s %s (%s) %s(%s)\n", t, ll_ext(ft->base), lt(ft->base), sig, fp, args);
+  return t;
+}
+
 static char* ll_logic(struct node_t* n) {
   int is_and = n->type == NODE_AND;
   char* a = ll_cond(n->left);
@@ -4709,6 +6337,54 @@ static char* ll_coalesce(struct node_t* n) {
   return t;
 }
 
+// C bitfields: read the bytes that hold the bits as one integer (i8, i16, i24...), then shift and mask.
+// Little-endian, like every target nullC builds for: the first field sits in the lowest bits.
+static int bf_bits(struct node_t* n) { return ((n->mbit + n->mwidth + 7) / 8) * 8; }
+
+static char* ll_bitfield_load(struct node_t* n) {
+  char* addr = ll_addr(n);
+  int w = bf_bits(n);
+  char* raw = ll_new_tmp();
+  out("  %s = load i%d, ptr %s, align 1\n", raw, w, addr);
+  // move the field to the top, then shift it back down: sign-extends signed fields, zero-fills unsigned ones
+  char* up = ll_new_tmp();
+  out("  %s = shl i%d %s, %d\n", up, w, raw, w - n->mbit - n->mwidth);
+  char* down = ll_new_tmp();
+  int sgn = n->ty->is_signed && n->ty != ty_bool;
+  out("  %s = %s i%d %s, %d\n", down, sgn ? "ashr" : "lshr", w, up, w - n->mwidth);
+  int tb = n->ty->size * 8;
+  if (n->ty == ty_bool) tb = 8;
+  if (w == tb) return down;
+  char* r = ll_new_tmp();
+  if (w > tb) out("  %s = trunc i%d %s to i%d\n", r, w, down, tb);
+  else out("  %s = %s i%d %s to i%d\n", r, sgn ? "sext" : "zext", w, down, tb);
+  return r;
+}
+
+static void ll_bitfield_store(struct node_t* n, char* addr, char* v) {
+  int w = bf_bits(n);
+  int tb = n->ty == ty_bool ? 8 : n->ty->size * 8;
+  char* wide = v;
+  if (w != tb) {
+    wide = ll_new_tmp();
+    if (w > tb) out("  %s = zext i%d %s to i%d\n", wide, tb, v, w);
+    else out("  %s = trunc i%d %s to i%d\n", wide, tb, v, w);
+  }
+  unsigned long long field = (n->mwidth >= 64 ? ~0ULL : ((1ULL << n->mwidth) - 1)) << n->mbit;
+  unsigned long long all = w >= 64 ? ~0ULL : ((1ULL << w) - 1);
+  char* old = ll_new_tmp();
+  out("  %s = load i%d, ptr %s, align 1\n", old, w, addr);
+  char* shifted = ll_new_tmp();
+  out("  %s = shl i%d %s, %d\n", shifted, w, wide, n->mbit);
+  char* masked = ll_new_tmp();
+  out("  %s = and i%d %s, %lld\n", masked, w, shifted, (long long)(field & all));
+  char* kept = ll_new_tmp();
+  out("  %s = and i%d %s, %lld\n", kept, w, old, (long long)(~field & all));
+  char* nv = ll_new_tmp();
+  out("  %s = or i%d %s, %s\n", nv, w, kept, masked);
+  out("  store i%d %s, ptr %s, align 1\n", w, nv, addr);
+}
+
 static char* ll_expr(struct node_t* n) {
   switch (n->type) {
     case NODE_COALESCE:
@@ -4727,9 +6403,11 @@ static char* ll_expr(struct node_t* n) {
     case NODE_GVAR:
     case NODE_DEREF:
     case NODE_MEMBER: {
+      if (n->type == NODE_MEMBER && n->mwidth) return ll_bitfield_load(n);
       char* addr = ll_addr(n);
       char* t = ll_new_tmp();
-      out("  %s = load %s, ptr %s\n", t, lt(n->ty), addr);
+      if (n->type == NODE_MEMBER && n->munaligned) out("  %s = load %s, ptr %s, align 1\n", t, lt(n->ty), addr);
+      else out("  %s = load %s, ptr %s\n", t, lt(n->ty), addr);
       return t;
     }
 
@@ -4767,6 +6445,12 @@ static char* ll_expr(struct node_t* n) {
 
     case NODE_EQ: case NODE_NE: case NODE_LT: case NODE_LE: case NODE_GT: case NODE_GE:
       return ll_cmp(n);
+
+    case NODE_FUNCREF:
+      return S("@%.*s", n->glen, n->gname);
+
+    case NODE_CALLPTR:
+      return ll_callptr(n);
 
     case NODE_CALL: {
       char* r = ll_call(n);
@@ -4893,7 +6577,9 @@ static void ll_assign(struct node_t* s) {
   }
 
   char* v = s->right ? ll_val(s->right, t) : ll_const(0, t);
-  out("  store %s %s, ptr %s\n", lt(t), v, addr);
+  if (target->type == NODE_MEMBER && target->mwidth) { ll_bitfield_store(target, addr, v); return; }
+  if (target->type == NODE_MEMBER && target->munaligned) out("  store %s %s, ptr %s, align 1\n", lt(t), v, addr);
+  else out("  store %s %s, ptr %s\n", lt(t), v, addr);
 }
 
 
@@ -4942,6 +6628,10 @@ static void ll_stmt(struct node_t* s) {
 
     case NODE_CALL:
       ll_call(s);
+      return;
+
+    case NODE_CALLPTR:
+      ll_callptr(s);
       return;
 
     case NODE_BLOCK: {
@@ -5107,6 +6797,8 @@ static void ll_program(struct parser_t* p, struct node_t* tree) {
       out("@%.*s = global %s %s\n", g->len, g->name, lt(g->ty), ll_fconst(g->finit, g->ty));
     } else if (g->init_str) {
       out("@%.*s = global ptr %s\n", g->len, g->name, ll_string(g->init_str, g->init_strlen));
+    } else if (g->init_fn) {
+      out("@%.*s = global ptr @%s\n", g->len, g->name, g->init_fn);
     } else {
       out("@%.*s = global %s %s\n", g->len, g->name, lt(g->ty), ll_const(g->init, g->ty));
     }
@@ -5199,6 +6891,7 @@ static void usage(void) {
     "  -O0 -O1 -O2 -O3            optimization level (default -O2)\n"
     "  -lNAME -LDIR               link a C library, e.g. -lm or -lSDL2\n"
     "  -framework NAME -FDIR      macOS: link a framework, e.g. -framework ApplicationServices\n"
+    "  -IDIR -DNAME[=VALUE]       for imported C headers: where to look, and #defines\n"
     "  -keep-ll                   keep the generated .ll file next to the program\n"
     "  -debug                     stop with the file and line when a null pointer is used\n");
 }
@@ -5224,7 +6917,7 @@ static const char* find_exe_dir(const char* argv0) {
   return buf;
 }
 
-// run a command line; Windows' cmd.exe needs the whole line wrapped in one more pair of quotes
+// run a command line; Windows' cmd.exe needs the whole line wrapped in one more pair of quotes :)
 static int run_command(const char* cmd) {
 #ifdef _WIN32
   char* w = malloc(strlen(cmd) + 3);
@@ -5302,6 +6995,15 @@ int main(int argc, char** argv) {
       if (nfw_dirs < 16) fw_dirs[nfw_dirs++] = a;
       continue;
     }
+    if (a[0] == '-' && (a[1] == 'I' || a[1] == 'D')) {   // -I/path, -DNAME=1: for the C headers you import
+      char both[4096];
+      if (!a[2]) {
+        if (i + 1 >= argc) { fprintf(stderr, "nullc: %s needs a value\n", a); return 1; }
+        snprintf(both, sizeof both, "%s%s", a, argv[++i]);
+      } else snprintf(both, sizeof both, "%s", a);
+      append_arg(cli_cflags, sizeof cli_cflags, both);
+      continue;
+    }
     if (strcmp(a, "-h") == 0 || strcmp(a, "--help") == 0) { usage(); return 0; }
     if (a[0] == '-') { fprintf(stderr, "nullc: unknown option '%s'\n", a); usage(); return 1; }
     if (input) { fprintf(stderr, "nullc: only one input file (use import for more)\n"); return 1; }
@@ -5377,15 +7079,8 @@ int main(int argc, char** argv) {
   append_arg(cmd, sizeof cmd, "-Wno-override-module");
   append_arg(cmd, sizeof cmd, llpath);
   char* wpath = write_wrappers(&p, exe);   // C helpers for struct-by-value / static inline C functions
-  if (wpath) {
-    for (int i = 0; i < nwrap_headers; i++) append_arg(cmd, sizeof cmd, wrap_dirs[i]);
-    for (int i = 0; i < nfw_dirs; i++) append_arg(cmd, sizeof cmd, fw_dirs[i]);
-    const char* cflags = getenv("NULLC_CFLAGS");
-    if (cflags) { size_t n = strlen(cmd); snprintf(cmd + n, sizeof cmd - n, " %s", cflags); }
-    append_arg(cmd, sizeof cmd, "-x");
-    append_arg(cmd, sizeof cmd, "c");
-    append_arg(cmd, sizeof cmd, wpath);
-  }
+  char wobj[4300] = "";
+  if (wpath) snprintf(wobj, sizeof wobj, "%s.o", wpath);
   append_arg(cmd, sizeof cmd, "-o");
   append_arg(cmd, sizeof cmd, exe);
   for (int i = 0; i < nlibs; i++) append_arg(cmd, sizeof cmd, libs[i]);
@@ -5399,17 +7094,39 @@ int main(int argc, char** argv) {
   int rc;
   if (wpath) {
 
-   
-    char lto[16700];
-    snprintf(lto, sizeof lto, "%s", cmd);
-    append_arg(lto, sizeof lto, "-flto");
+    rc = 1;
+    for (int lto = 1; lto >= 0 && rc != 0; lto--) {
+      char wc[16700];
+      snprintf(wc, sizeof wc, "%s", cc ? cc : "clang");
+      append_arg(wc, sizeof wc, "-c");
+      append_arg(wc, sizeof wc, "-O2");
+      if (lto) append_arg(wc, sizeof wc, "-flto");
+      for (int i = 0; i < nwrap_headers; i++) append_arg(wc, sizeof wc, wrap_dirs[i]);
+      for (int i = 0; i < nfw_dirs; i++) append_arg(wc, sizeof wc, fw_dirs[i]);
+      const char* cflags = c_flags();
+      if (cflags) { size_t n = strlen(wc); snprintf(wc + n, sizeof wc - n, " %s", cflags); }
+      append_arg(wc, sizeof wc, "-x");
+      append_arg(wc, sizeof wc, "c");
+      append_arg(wc, sizeof wc, wpath);
+      append_arg(wc, sizeof wc, "-o");
+      append_arg(wc, sizeof wc, wobj);
+      char lc[16700];
+      snprintf(lc, sizeof lc, "%s", cmd);
+      append_arg(lc, sizeof lc, wobj);
+      if (lto) append_arg(lc, sizeof lc, "-flto");
+      if (lto) {   // quiet: a failure here just means "try without LTO"
 #ifdef _WIN32
-    { size_t n = strlen(lto); snprintf(lto + n, sizeof lto - n, " 2> NUL"); }
+        { size_t n = strlen(wc); snprintf(wc + n, sizeof wc - n, " 2> NUL"); }
+        { size_t n = strlen(lc); snprintf(lc + n, sizeof lc - n, " 2> NUL"); }
 #else
-    { size_t n = strlen(lto); snprintf(lto + n, sizeof lto - n, " 2> /dev/null"); }
+        { size_t n = strlen(wc); snprintf(wc + n, sizeof wc - n, " 2> /dev/null"); }
+        { size_t n = strlen(lc); snprintf(lc + n, sizeof lc - n, " 2> /dev/null"); }
 #endif
-    rc = run_command(lto);
-    if (rc != 0) rc = run_command(cmd);
+      }
+      rc = run_command(wc);
+      if (rc == 0) rc = run_command(lc);
+    }
+    remove(wobj);
   } else {
     rc = run_command(cmd);
   }
