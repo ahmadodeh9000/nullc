@@ -2,6 +2,7 @@
 // @about  : tinywm rewritten in nullC so i can test x11 and c interop :D, it works in my machine so it should works in urs
 // @note   : the test was in void linux
 // to run tinywm.nc just 'nullc tinywm.nc -lX11' and it should works fine
+// SAFETY FIRST: USE "Xephyr" TO TEST IT, OR IT WILL MESS UP WITH YOUR CURRENT WINDOW MANAGER (I HAVE LEARNED IN THE HARD WAY)
 
 
 
