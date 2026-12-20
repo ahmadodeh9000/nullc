@@ -65,6 +65,9 @@ nullc hello.nc -o hello     # build an executable
 nullc -check hello.nc       # only check for errors
 ```
 
+## My Projects in nullC
+you can check my minimal window manager that was written in nullC [nwm](https://github.com/ahmadodeh9000/nwm)
+
 ## Why nullC
 
 - **Strict types:** `i32`, `u8`, `f64`... no silent conversions, no surprise overflows from mixing types.
