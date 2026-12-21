@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="#install">Install</a> ·
-  <a href="docs/Learn_nullC_in_a_Afernoon.md">Learn it</a> ·
+  <a href="docs/Learn_nullC_in_an_Afternoon.md">Learn it</a> ·
   <a href="LICENSE">MIT License</a>
 </p>
 
@@ -86,7 +86,7 @@ you can check my minimal window manager that was written in nullC [nwm](https://
 
 ## Learn it
 
-[Learn nullC in an Afternoon](docs/Learn_nullC_in_a_Afernoon.md) teaches the whole language in a few hours, with exercises.
+[Learn nullC in an Afternoon](docs/Learn_nullC_in_an_Afternoon.md) teaches the whole language in a few hours, with exercises.
 
 ## License
 
