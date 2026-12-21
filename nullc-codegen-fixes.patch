@@ -1,0 +1,414 @@
+From a95106e299905b27139c5718d568edaacf40dbb9 Mon Sep 17 00:00:00 2001
+From: Ahmad Odeh <ahmadodeh9000@users.noreply.github.com>
+Date: Mon, 21 Dec 2026 22:11:54 +0300
+Subject: [PATCH] Fix null dereferences, compound assignment, u64 folding,
+ shifts and division
+
+- null dereferences crash reliably (functions are null_pointer_is_valid),
+  and -debug catches p[i] on a null p
+- x op= y and x++/x-- evaluate x once (a[f()] += 1 called f() twice)
+- u64 constants and literals above 2^63-1 fold with their real values
+- a runtime shift amount wraps to the type's width instead of LLVM poison
+- x / 0 and x % 0 stop with "file.nc:LINE: division by zero";
+  MIN / -1 wraps to MIN and MIN % -1 is 0
+---
+ main.c | 229 ++++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 201 insertions(+), 28 deletions(-)
+
+diff --git a/main.c b/main.c
+index 295eaaa..99a6cc2 100644
+--- a/main.c
++++ b/main.c
+@@ -1220,6 +1220,7 @@ struct const_t {
+   double fval;
+   int is_bool; // for const bool
+   struct type_t* cty; // a 64-bit C constant like ((uint64_t)-1): keeps its width in '...' calls
++  int big;            // a u64 value above 2^63-1 (val holds its bits)
+ };
+ 
+ #define MAX_VARS 2048
+@@ -1449,6 +1450,7 @@ enum node_type_t {
+   NODE_DEFER,      // defer stmt : left = the statement to run when the block ends
+   NODE_COALESCE,   // a ?? b : cond = a, then = fallback value, els = fallback statement
+   NODE_FNUM,
++  NODE_CACHED,     // x += 1, x++: reads x through the address ll_assign already worked out (left = x)
+ };
+ 
+ struct node_t {
+@@ -1854,8 +1856,8 @@ static void check_lit_node(struct node_t* n, struct type_t* t) {
+ }
+ 
+ static struct node_t* fold_float(struct node_t* l, struct node_t* r, enum node_type_t t) {
+-  double a = is_flit(l) ? l->fnum : (double)l->num_val;
+-  double b = !r ? 0 : is_flit(r) ? r->fnum : (double)r->num_val;
++  double a = is_flit(l) ? l->fnum : l->big ? (double)(unsigned long long)l->num_val : (double)l->num_val;
++  double b = !r ? 0 : is_flit(r) ? r->fnum : r->big ? (double)(unsigned long long)r->num_val : (double)r->num_val;
+   switch (t) {
+     case NODE_NEG: return new_fnum(-a);
+     case NODE_ADD: return new_fnum(a + b);
+@@ -1866,10 +1868,86 @@ static struct node_t* fold_float(struct node_t* l, struct node_t* r, enum node_t
+   }
+ }
+ 
++// a literal result: above 2^63-1 it only fits u64
++static struct node_t* new_unum(unsigned long long v) {
++  struct node_t* n = new_num((long long)v);
++  if (v > 0x7FFFFFFFFFFFFFFFULL) { n->big = 1; n->ty = ty_u64; }
++  return n;
++}
++
++// a literal's value as sign + magnitude, so u64 values above 2^63-1 and negative numbers can meet
++static void lit_sm(struct node_t* n, int* neg, unsigned long long* mag) {
++  *neg = !n->big && n->num_val < 0;
++  *mag = *neg ? 0ULL - (unsigned long long)n->num_val : (unsigned long long)n->num_val;
++}
++
++// -1, 0 or 1: compares two integer literals by their real values (-1 < 18446744073709551615)
++static int lit_cmp(struct node_t* l, struct node_t* r) {
++  int an, bn;
++  unsigned long long am, bm;
++  lit_sm(l, &an, &am);
++  lit_sm(r, &bn, &bm);
++  if (an != bn) return an ? -1 : 1;
++  if (am == bm) return 0;
++  return (am < bm) != an ? -1 : 1;   // for negatives, the bigger magnitude is the smaller number
++}
++
++// a sign + magnitude result as a literal; NULL if no integer type holds it
++static struct node_t* sm_num(int neg, unsigned long long mag) {
++  if (!neg) return new_unum(mag);
++  if (mag > 0x8000000000000000ULL) return NULL;
++  return new_num((long long)(0ULL - mag));
++}
++
++// literals where one is above 2^63-1, or the signed answer overflowed: work in the real values.
++// Sets *over when the answer fits no integer type.
++static struct node_t* fold_u64(struct node_t* l, struct node_t* r, enum node_type_t t, int* over) {
++  int an, bn = 0;
++  unsigned long long a, b = 0, v = 0;
++  lit_sm(l, &an, &a);
++  if (r) lit_sm(r, &bn, &b);
++  struct node_t* res = NULL;
++  switch (t) {
++    case NODE_SUB: bn = !bn && b != 0; /* a - b is a + (-b) */ /* fall through */
++    case NODE_ADD:
++      if (an == bn) { if (__builtin_add_overflow(a, b, &v)) { *over = 1; return NULL; } res = sm_num(an, v); }
++      else if (a >= b) res = sm_num(an, a - b);
++      else res = sm_num(bn, b - a);
++      break;
++    case NODE_MUL:
++      if (__builtin_mul_overflow(a, b, &v)) { *over = 1; return NULL; }
++      res = sm_num(v != 0 && an != bn, v);
++      break;
++    default:
++      // the rest need both sides as plain u64 values
++      if (an || bn) fail("a negative number can't be combined with a u64 value above 9223372036854775807");
++      switch (t) {
++        case NODE_DIV:  if (b == 0) return NULL; v = a / b; break;
++        case NODE_MOD:  if (b == 0) return NULL; v = a % b; break;
++        case NODE_BAND: v = a & b; break;
++        case NODE_BOR:  v = a | b; break;
++        case NODE_BXOR: v = a ^ b; break;
++        case NODE_BNOT: v = ~a; break;
++        case NODE_SLL:  if (b > 63) return NULL; v = a << b; if ((v >> b) != a) { *over = 1; return NULL; } break;
++        case NODE_SRA:  if (b > 63) return NULL; v = a >> b; break;
++        default: *over = 1; return NULL;   // NODE_NEG: -BIG has no value in any type
++      }
++      res = new_unum(v);
++  }
++  if (!res) *over = 1;
++  return res;
++}
++
+ static struct node_t* fold(struct node_t* l, struct node_t* r, enum node_type_t t) {
+   if (!is_anylit(l) || (r && !is_anylit(r))) return NULL;
+-  if (l->big || (r && r->big)) return NULL;
+   if (is_flit(l) || (r && is_flit(r))) return fold_float(l, r, t);
++  if (l->big || (r && r->big)) {
++    if ((t == NODE_DIV || t == NODE_MOD) && r && !r->big && r->num_val == 0) return NULL;   // new_arith reports it
++    int over = 0;
++    struct node_t* u = fold_u64(l, r, t, &over);
++    if (over) fail("constant overflow");
++    return u;
++  }
+   long long a = l->num_val, b = r ? r->num_val : 0, v = 0;
+   int over = 0;
+   switch (t) {
+@@ -1887,6 +1965,11 @@ static struct node_t* fold(struct node_t* l, struct node_t* r, enum node_type_t
+     case NODE_SRA:  if (b < 0 || b > 63) return NULL; v = a >> b; break;
+     default: return NULL;
+   }
++  if (over && (t == NODE_ADD || t == NODE_SUB || t == NODE_MUL || (t == NODE_SLL && a >= 0))) {   // 9223372036854775807 + 1 still fits u64
++    int over2 = 0;
++    struct node_t* u = fold_u64(l, r, t, &over2);
++    if (u && !over2) return u;
++  }
+   if (over) fail("constant overflow");
+   return new_num(v);
+ }
+@@ -1901,6 +1984,10 @@ static struct node_t* new_arith(struct node_t* l, struct node_t* r, enum node_ty
+   }
+   int sp = l->pos, se = r ? r->end : l->end;
+ 
++  if ((t == NODE_DIV || t == NODE_MOD) && r && is_lit(r) && r->num_val == 0 && !r->big && !is_float_ty(l->ty)) {
++    report_at(r->pos, r->end, NULL, "division by zero");
++  }
++
+   if (is_float_ty(l->ty) || (r && is_float_ty(r->ty))) {
+     if (t != NODE_ADD && t != NODE_SUB && t != NODE_MUL && t != NODE_DIV && t != NODE_MOD && t != NODE_NEG) {
+       report_at(sp, se, "cast to an integer first if you really mean the bits", "bitwise operators and shifts need integers, not floats");
+@@ -1961,6 +2048,7 @@ static struct node_t* new_arith(struct node_t* l, struct node_t* r, enum node_ty
+ 
+   struct node_t* n = new_bin(l, r, t);
+   n->ty = ty;
++  if ((t == NODE_DIV || t == NODE_MOD) && !is_lit(r)) n->where = src_where(r->pos);   // x / y stops on y == 0
+   return n;
+ }
+ 
+@@ -1991,17 +2079,14 @@ static struct node_t* new_cmp(struct node_t* l, struct node_t* r, enum node_type
+       report_at(l->pos, r->end, "pointers compare only with the same pointer type, void*, or 0", "type mismatch in comparison: '%s' vs '%s'", a, b);
+     }
+   } else if (is_lit(l) && is_lit(r)) {   // 705032704 == 5000000000: decide it now, not in 32 bits
+-    int un = l->big || r->big;
+-    unsigned long long ua = (unsigned long long)l->num_val, ub = (unsigned long long)r->num_val;
+-    long long a = l->num_val, b = r->num_val;
+-    int v = 0;
++    int c = lit_cmp(l, r), v = 0;
+     switch (t) {
+-      case NODE_EQ: v = a == b; break;
+-      case NODE_NE: v = a != b; break;
+-      case NODE_LT: v = un ? ua < ub : a < b; break;
+-      case NODE_LE: v = un ? ua <= ub : a <= b; break;
+-      case NODE_GT: v = un ? ua > ub : a > b; break;
+-      default:      v = un ? ua >= ub : a >= b; break;
++      case NODE_EQ: v = c == 0; break;
++      case NODE_NE: v = c != 0; break;
++      case NODE_LT: v = c < 0; break;
++      case NODE_LE: v = c <= 0; break;
++      case NODE_GT: v = c > 0; break;
++      default:      v = c >= 0; break;
+     }
+     struct node_t* k = new_num(v);
+     k->ty = ty_bool;
+@@ -2351,6 +2436,7 @@ static struct node_t* parse_primary_inner(struct parser_t* p) {
+       struct node_t* n = new_num(c->val);
+       if (c->is_bool) { n->ty = ty_bool; n->fixed = 1; }
+       if (c->cty) n->ty = c->cty;
++      if (c->big || (c->cty == ty_u64 && c->val < 0)) { n->big = 1; n->ty = ty_u64; }   // UINT64_MAX, 0xcbf29ce484222325...
+       return n;
+     }
+ 
+@@ -2547,7 +2633,7 @@ static struct node_t* make_sub(struct node_t* l, struct node_t* r) {
+   return n;
+ }
+ 
+-static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* target) {
++static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* lhs) {
+   enum token_type_t op = p->curr.type;
+ 
+   if (op == TOK_ASSIGN) {
+@@ -2555,6 +2641,14 @@ static struct node_t* parse_assign_value(struct parser_t* p, struct node_t* targ
+     return parse_expr(p);
+   }
+ 
++  // a[f()] += 1 must call f() once: the value reads the target through the address the store uses
++  struct node_t* target = calloc(1, sizeof(struct node_t));
++  target->type = NODE_CACHED;
++  target->left = lhs;
++  target->ty = lhs->ty;
++  target->pos = lhs->pos;
++  target->end = lhs->end;
++
+   if (op == TOK_INC) { advance(p); return make_add(target, new_num(1)); }
+   if (op == TOK_DEC) { advance(p); return make_sub(target, new_num(1)); }
+ 
+@@ -2602,6 +2696,7 @@ static int addr_nonnull(struct node_t* v) {
+ // this fucked me so bad
+ static int is_nonnull(struct node_t* v) {
+   if (v->ty->kind == TY_PTR && v->ty->nonnull) return 1;
++  if (v->type == NODE_CACHED) return is_nonnull(v->left);
+   if (v->type == NODE_STR) return 1;
+   if (v->type == NODE_ADDR) return addr_nonnull(v->left);
+   if ((v->type == NODE_ADD || v->type == NODE_SUB) && v->ty->kind == TY_PTR) {   // p + i: as non-null as p
+@@ -3475,6 +3570,7 @@ static void parse_const(struct parser_t* p) {
+   } else {
+     c->val = v->num_val;
+     c->is_bool = ty == ty_bool;
++    c->big = v->big || (ty == ty_u64 && v->num_val < 0);
+   }
+ }
+ 
+@@ -6130,6 +6226,7 @@ static char* ll_val(struct node_t* n, struct type_t* want) {
+     return ll_conv(ll_fconst(n->fnum, ty_f64), ty_f64, want);
+   }
+   if (n->type == NODE_NUM) {
++    if (n->big && want->kind == TY_FLOAT) return ll_fconst((double)(unsigned long long)n->num_val, want);
+     if (want->kind == TY_PTR && n->num_val != 0) {
+       char* w = ll_new_tmp();
+       out("  %s = inttoptr i64 %lld to ptr\n", w, n->num_val);
+@@ -6160,6 +6257,19 @@ static char* ll_string(const char* s, int len);
+ 
+ static char* ll_call(struct node_t* n);
+ 
++// -debug: stop with the file and line if the pointer v is null
++static void ll_null_check(char* v, const char* where) {
++  char* c = ll_new_tmp();
++  char* bad = ll_new_label();
++  char* ok = ll_new_label();
++  out("  %s = icmp eq ptr %s, null\n", c, v);
++  out("  br i1 %s, label %%%s, label %%%s\n", c, bad, ok);
++  ll_start_block(bad);
++  char* msg = fmt_msg("%s: null pointer used here", where);
++  out("  call void @nullc.fail(ptr %s)\n  unreachable\n", ll_string(msg, (int)strlen(msg)));
++  ll_start_block(ok);
++}
++
+ static char* ll_addr(struct node_t* n) {
+   switch (n->type) {
+     case NODE_CALL:   // GetMousePosition().x, or passing it on to another helper
+@@ -6169,18 +6279,24 @@ static char* ll_addr(struct node_t* n) {
+     case NODE_VAR:  return S("%%l%d", -n->offset);
+     case NODE_GVAR: return S("@%.*s", n->glen, n->gname);
+     case NODE_DEREF: {
+-      char* v = ll_val(n->left, n->left->ty);
+-      if (opt_debug && n->where && !is_nonnull(n->left)) {   // -debug: stop with the line instead of crashing
+-        char* c = ll_new_tmp();
+-        char* bad = ll_new_label();
+-        char* ok = ll_new_label();
+-        out("  %s = icmp eq ptr %s, null\n", c, v);
+-        out("  br i1 %s, label %%%s, label %%%s\n", c, bad, ok);
+-        ll_start_block(bad);
+-        char* msg = fmt_msg("%s: null pointer used here", n->where);
+-        out("  call void @nullc.fail(ptr %s)\n  unreachable\n", ll_string(msg, (int)strlen(msg)));
+-        ll_start_block(ok);
++      struct node_t* pl = n->left;
++      // p[i] is *(p + i): check p itself, since p + i is not null even when p is
++      if (opt_debug && n->where && (pl->type == NODE_ADD || pl->type == NODE_SUB)
++          && pl->ty->kind == TY_PTR && pl->right->ty->kind != TY_PTR) {
++        char* base = ll_val(pl->left, pl->left->ty);
++        if (!is_nonnull(pl->left)) ll_null_check(base, n->where);
++        char* off = ll_val(pl->right, ty_i64);
++        if (pl->type == NODE_SUB) {
++          char* neg = ll_new_tmp();
++          out("  %s = sub i64 0, %s\n", neg, off);
++          off = neg;
++        }
++        char* t = ll_new_tmp();
++        out("  %s = getelementptr i8, ptr %s, i64 %s\n", t, base, off);
++        return t;
+       }
++      char* v = ll_val(pl, pl->ty);
++      if (opt_debug && n->where && !is_nonnull(pl)) ll_null_check(v, n->where);   // -debug: stop with the line instead of crashing
+       return v;
+     }
+     case NODE_MEMBER: {
+@@ -6470,8 +6586,7 @@ static char* ll_coalesce(struct node_t* n) {
+ // Little-endian, like every target nullC builds for: the first field sits in the lowest bits.
+ static int bf_bits(struct node_t* n) { return ((n->mbit + n->mwidth + 7) / 8) * 8; }
+ 
+-static char* ll_bitfield_load(struct node_t* n) {
+-  char* addr = ll_addr(n);
++static char* ll_bitfield_load_at(struct node_t* n, char* addr) {
+   int w = bf_bits(n);
+   char* raw = ll_new_tmp();
+   out("  %s = load i%d, ptr %s, align 1\n", raw, w, addr);
+@@ -6490,6 +6605,10 @@ static char* ll_bitfield_load(struct node_t* n) {
+   return r;
+ }
+ 
++static char* ll_bitfield_load(struct node_t* n) {
++  return ll_bitfield_load_at(n, ll_addr(n));
++}
++
+ static void ll_bitfield_store(struct node_t* n, char* addr, char* v) {
+   int w = bf_bits(n);
+   int tb = n->ty == ty_bool ? 8 : n->ty->size * 8;
+@@ -6514,8 +6633,20 @@ static void ll_bitfield_store(struct node_t* n, char* addr, char* v) {
+   out("  store i%d %s, ptr %s, align 1\n", w, nv, addr);
+ }
+ 
++static char* ll_cached_addr;   // the target's address while ll_assign works out x op= value
++
+ static char* ll_expr(struct node_t* n) {
+   switch (n->type) {
++    case NODE_CACHED: {
++      struct node_t* x = n->left;
++      if (!ll_cached_addr) { fprintf(stderr, "nullc fatal error: compound assignment without a target\n"); exit(1); }
++      if (x->type == NODE_MEMBER && x->mwidth) return ll_bitfield_load_at(x, ll_cached_addr);
++      char* t = ll_new_tmp();
++      if (x->type == NODE_MEMBER && x->munaligned) out("  %s = load %s, ptr %s, align 1\n", t, lt(x->ty), ll_cached_addr);
++      else out("  %s = load %s, ptr %s\n", t, lt(x->ty), ll_cached_addr);
++      return t;
++    }
++
+     case NODE_COALESCE:
+       return ll_coalesce(n);
+ 
+@@ -6658,6 +6789,43 @@ static char* ll_expr(struct node_t* n) {
+       fprintf(stderr, "nullc fatal error: llvm cannot emit node %d\n", n->type);
+       exit(1);
+   }
++  // the shift amount wraps to the type's width: x << 33 on an i32 is x << 1 (LLVM gives garbage otherwise)
++  if ((n->type == NODE_SLL || n->type == NODE_SRA) && !is_lit(r)) {
++    char* m = ll_new_tmp();
++    out("  %s = and %s %s, %d\n", m, lt(ty), b, ty->size * 8 - 1);
++    b = m;
++  }
++
++  if (n->type == NODE_DIV || n->type == NODE_MOD) {
++    // x / 0 stops the program with the line, instead of giving garbage (or a crash only at -O0)
++    if (!is_lit(r)) {
++      char* z = ll_new_tmp();
++      out("  %s = icmp eq %s %s, 0\n", z, lt(ty), b);
++      char* bad = ll_new_label();
++      char* ok = ll_new_label();
++      out("  br i1 %s, label %%%s, label %%%s\n", z, bad, ok);
++      ll_start_block(bad);
++      char* msg = n->where ? fmt_msg("%s: division by zero", n->where) : fmt_msg("division by zero");
++      out("  call void @nullc.fail(ptr %s)\n  unreachable\n", ll_string(msg, (int)strlen(msg)));
++      ll_start_block(ok);
++    }
++    // MIN / -1 wraps to MIN and MIN % -1 is 0, like every other signed overflow in nullC
++    if (sg && (!is_lit(r) || r->num_val == -1)) {
++      char* m1 = ll_new_tmp();
++      out("  %s = icmp eq %s %s, -1\n", m1, lt(ty), b);
++      char* safe = ll_new_tmp();
++      out("  %s = select i1 %s, %s 1, %s %s\n", safe, m1, lt(ty), lt(ty), b);
++      char* q = ll_new_tmp();
++      out("  %s = %s %s %s, %s\n", q, op, lt(ty), a, safe);
++      char* alt = ll_new_tmp();
++      if (n->type == NODE_DIV) out("  %s = sub %s 0, %s\n", alt, lt(ty), a);
++      else alt = "0";
++      char* res = ll_new_tmp();
++      out("  %s = select i1 %s, %s %s, %s %s\n", res, m1, lt(ty), alt, lt(ty), q);
++      return res;
++    }
++  }
++
+   char* t = ll_new_tmp();
+   out("  %s = %s %s %s, %s\n", t, op, lt(ty), a, b);
+   return t;
+@@ -6705,7 +6873,10 @@ static void ll_assign(struct node_t* s) {
+     return;
+   }
+ 
++  char* saved = ll_cached_addr;
++  ll_cached_addr = addr;
+   char* v = s->right ? ll_val(s->right, t) : ll_const(0, t);
++  ll_cached_addr = saved;
+   if (target->type == NODE_MEMBER && target->mwidth) { ll_bitfield_store(target, addr, v); return; }
+   if (target->type == NODE_MEMBER && target->munaligned) out("  store %s %s, ptr %s, align 1\n", lt(t), v, addr);
+   else out("  store %s %s, ptr %s\n", lt(t), v, addr);
+@@ -6882,7 +7053,9 @@ static void ll_func(struct node_t* f) {
+     strncat(params, piece, sizeof(params) - strlen(params) - 1);
+   }
+ 
+-  out("define%s %s @%.*s(%s) {\n", ll_ext(ll_ret), lt(ll_ret), f->flen, f->fname, params);
++  // null_pointer_is_valid: without it LLVM treats a null dereference as impossible and deletes or
++  // rewrites the code (garbage reads, lost writes, skipped calls) instead of letting it crash
++  out("define%s %s @%.*s(%s) null_pointer_is_valid {\n", ll_ext(ll_ret), lt(ll_ret), f->flen, f->fname, params);
+   ll_cur = "entry";
+   ll_term = 0;
+   out("entry:\n");
+-- 
+2.43.0
